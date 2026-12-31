@@ -5767,3 +5767,2924 @@
   }
 
   /* ========== [v16 5부 끝 — 바로 아래에 6부(완결)를 이어 붙이세요] ========== */
+  /* ========== [v16 6부 / 6 시작 — 피네스/조키/슬라이딩 물리·모션 · GK 선입력 · 군집 완화 · 득점 슬로우 · 메인 루프] ========== */
+
+  /* ==================== 14. 파워슛 윈드업 · 세컨볼 예약 · 3단계 슬라이딩 물리 · 유저 이동(피네스/조키) ==================== */
+  function updatePowerWindup(dt) {
+    const w = STATE.powerWindup;
+    if (!w) return;
+    const p = PLAYERS[w.playerId];
+    if (!p || BALL.owner !== p || STATE.goalPause > 0) {
+      if (p) p.windupAnim = 0;
+      STATE.powerWindup = null;
+      return;
+    }
+
+    w.timer -= dt;
+    p.windupAnim = Math.max(0, w.timer);
+    p.vx *= Math.pow(0.08, dt);
+    p.vz *= Math.pow(0.08, dt);
+    const liveAim = computeAssistedShootDir(p);
+    w.dirX = lerp(w.dirX, liveAim.x, 4 * dt);
+    w.dirZ = lerp(w.dirZ, liveAim.z, 4 * dt);
+    p.yaw = Math.atan2(w.dirX, w.dirZ);
+
+    if (w.timer <= 0) {
+      STATE.powerWindup = null;
+      p.windupAnim = 0;
+      firePowerShot(p, w.power, w.dirX, w.dirZ);
+    }
+  }
+
+  function updatePendingLooseAction(dt) {
+    const pend = STATE.pendingLooseAction;
+    if (!pend) return;
+    const u = getUser();
+    if (!u || STATE.goalPause > 0 || (BALL.owner && BALL.owner !== u)) {
+      STATE.pendingLooseAction = null;
+      return;
+    }
+    pend.timer -= dt;
+    if (pend.timer <= 0) {
+      STATE.pendingLooseAction = null;
+      return;
+    }
+    if (BALL.owner === u) {
+      const pSlot = pend.slot;
+      const pPow = pend.power;
+      const pUp = pend.specialUp;
+      const pDown = pend.specialDown;
+      const pLeft = pend.specialLeft;
+      const pCur = pend.curveDir;
+      STATE.pendingLooseAction = null;
+      if (pSlot === 'shoot') {
+        if (pLeft) beginPowerShotWindup(u, pPow);
+        else if (pUp) executeChipShot(u, pPow);
+        else executeShoot(u, pPow, pDown, pCur);
+      } else if (pSlot === 'pass') {
+        executePass(u, pPow, pUp, pDown);
+      } else {
+        executeThru(u, pPow);
+      }
+      return;
+    }
+
+    const d = dist2D(u.x, u.z, BALL.x, BALL.z);
+    const aerial = isAerialBall();
+    const reachXZ = BALL.isCornerCross ? 4.4 : (aerial ? 3.9 : 3.5);
+    const reachY = BALL.isCornerCross ? 3.7 : (aerial ? 3.5 : 2.6);
+    if (d <= reachXZ && BALL.y <= reachY) {
+      executeLooseBallAction(u, pend.slot, pend.power, pend.specialUp, pend.specialDown, pend.specialLeft, pend.curveDir, false);
+    }
+  }
+
+  // ★ v16 3단계 슬라이딩 태클 물리 (Approach -> Slide 미끄러짐 -> Recover 기상 딜레이)
+  function stepSlideTacklePhysics(p, dt) {
+    if (p.slideTimer > 0) {
+      p.slideTimer = Math.max(0, p.slideTimer - dt);
+      const prog = clamp(1 - p.slideTimer / Math.max(0.2, p.slideDur || 0.64), 0, 1);
+      if (prog < 0.22) {
+        p.slidePhase = 'approach';
+        p.vx *= Math.pow(0.75, dt);
+        p.vz *= Math.pow(0.75, dt);
+      } else {
+        p.slidePhase = 'slide';
+        const friction = prog > 0.72 ? 0.04 : 0.16;
+        p.vx *= Math.pow(friction, dt);
+        p.vz *= Math.pow(friction, dt);
+      }
+      if (p.slideTimer <= 0) {
+        p.slidePhase = 'recover';
+        p.slideRecover = p.slideRecoverDur || 0.42;
+      }
+      const bx = getPlayerBoundX(), bz = getPlayerBoundZ();
+      p.x = clamp(p.x + p.vx * dt, -bx, bx);
+      p.z = clamp(p.z + p.vz * dt, -bz, bz);
+      return true;
+    }
+    if (p.slideRecover > 0) {
+      p.slideRecover = Math.max(0, p.slideRecover - dt);
+      p.slidePhase = p.slideRecover > 0 ? 'recover' : 'none';
+      p.vx *= Math.pow(0.02, dt);
+      p.vz *= Math.pow(0.02, dt);
+      return true;
+    }
+    p.slidePhase = 'none';
+    return false;
+  }
+
+  function updateUserPlayer(dt) {
+    const u = getUser();
+    if (!u) return;
+
+    if (INPUT.keys['q']) STATE.camYaw = wrapAngle(STATE.camYaw + 2.3 * dt);
+    if (INPUT.keys['e']) STATE.camYaw = wrapAngle(STATE.camYaw - 2.3 * dt);
+
+    if (STATE.matchPhase === 'pk' && STATE.pk) {
+      if (CHARGE.active && BALL.owner === u) {
+        CHARGE.value = clamp(CHARGE.value + CHARGE.rate * dt, 0, 1);
+        const liveAim = computeAssistedShootDir(u);
+        CHARGE.curveDir = computeCrossCornerCurveSign(u, liveAim);
+        updateGaugeUI();
+        if (CHARGE.value >= 1.0) releaseCharge('shoot');
+      }
+      return;
+    }
+
+    const raw = getRawStick();
+    const moving = raw.mag > 0.08;
+    const oppHasBall = !!(BALL.owner && BALL.owner.team !== u.team);
+    const isFkLocked = (STATE.screen === 'practice' && CFG.pracDrill === 'fk' && CFG.pracRole === 'kicker' && BALL.owner === u);
+    const isLockedSpot = (
+      isFkLocked ||
+      (STATE.matchPhase === 'kickoffPass' && BALL.owner === u) ||
+      ((STATE.matchPhase === 'throwin' || STATE.matchPhase === 'goalkick' || STATE.matchPhase === 'corner') && STATE.setpiece && STATE.setpiece.takerId === u.id)
+    );
+    const isWindingUp = !!(STATE.powerWindup && STATE.powerWindup.playerId === u.id);
+
+    // 수비 모드가 끝나면 조키 홀드 자동 해제
+    if (!oppHasBall && INPUT.jockey) {
+      INPUT.jockey = false;
+      ui.btnBL.classList.remove('jockey-on');
+    }
+
+    const finesseOn = !isLockedSpot && !isWindingUp && isUserFinesseActive(u, raw);
+    const jockeyOn = !isLockedSpot && !isWindingUp && oppHasBall && u.role !== 'GK' && INPUT.jockey;
+    u.finesseBlend = lerp(u.finesseBlend || 0, finesseOn ? 1 : 0, 11 * dt);
+    u.jockeyActive = jockeyOn;
+
+    const knockBurstActive = u.knockOnBurst > 0;
+    const sprinting = !isLockedSpot && !isWindingUp && !finesseOn && !jockeyOn && (INPUT.sprint || knockBurstActive) && moving && u.stamina > 0.5;
+    if (sprinting) {
+      u.stamina = Math.max(0, u.stamina - STAMINA_DRAIN_60S * (knockBurstActive ? 1.15 : 1.0) * dt);
+    } else if (!isWindingUp) {
+      u.stamina = Math.min(100, u.stamina + (moving ? (finesseOn || jockeyOn ? 7.2 : 5.2) : 13.5) * dt);
+    }
+
+    const forwardAmt = -raw.iy;
+    const rightAmt = raw.ix;
+    const worldDx = fwdX(STATE.camYaw) * forwardAmt + rightX(STATE.camYaw) * rightAmt;
+    const worldDz = fwdZ(STATE.camYaw) * forwardAmt + rightZ(STATE.camYaw) * rightAmt;
+    const wLen = Math.hypot(worldDx, worldDz);
+
+    const boundX = getPlayerBoundX();
+    const boundZ = getPlayerBoundZ();
+
+    if (u.role === 'GK' && (u.diveTimer > 0 || u.diveRecover > 0)) {
+      if (u.diveTimer > 0) {
+        u.diveTimer -= dt;
+        u.vx *= Math.pow(0.28, dt); u.vz *= Math.pow(0.28, dt);
+        u.x = clamp(u.x + u.vx * dt, -boundX, boundX);
+        u.z = clamp(u.z + u.vz * dt, -boundZ, boundZ);
+      } else {
+        u.diveRecover -= dt;
+        u.vx *= 0.8; u.vz *= 0.8;
+      }
+      return;
+    }
+
+    // 3단계 슬라이딩 태클 진행 중
+    if (stepSlideTacklePhysics(u, dt)) {
+      return;
+    }
+
+    if (isLockedSpot || isWindingUp) {
+      u.vx *= 0.7; u.vz *= 0.7;
+      if (moving && wLen > 0.05 && !isWindingUp) u.yaw = lerpAngle(u.yaw, Math.atan2(worldDx, worldDz), 9 * dt);
+    } else if (u.stunTimer <= 0) {
+      const isSoc = (STATE.activeSport === 'soccer');
+      const spdMul = getStatMulFor(u, 'speed', 0.68, 1.22);
+      const drbMul = getStatMulFor(u, 'dribble', 0.72, 1.22);
+      const hasBall = (BALL.owner === u);
+
+      if (jockeyOn && BALL.owner) {
+        // ★ v16 수비 조키(Jockey): 공 소유자를 정면으로 바라보며 골문 축 유지 + 민첩한 좌우/백스텝!
+        const carrier = BALL.owner;
+        const ownGoalX = u.team === 'B' ? -COURT.hw : COURT.hw;
+        const toBallYaw = Math.atan2(carrier.x - u.x, carrier.z - u.z);
+        u.yaw = lerpAngle(u.yaw, toBallYaw, 14 * dt);
+
+        const jockeySpd = (isSoc ? 6.8 : 7.3) * spdMul;
+        if (moving && wLen > 0.05) {
+          const nx = worldDx / wLen, nz = worldDz / wLen;
+          // 유저 입력 + 살짝의 골문 축 자석 보정으로 헛돌지 않게 보조
+          const gDx = (carrier.x * 0.80 + ownGoalX * 0.20) - u.x;
+          const gDz = (carrier.z * 0.88) - u.z;
+          const gLen = Math.hypot(gDx, gDz) || 1;
+          const mixX = lerp(nx, gDx / gLen, 0.20);
+          const mixZ = lerp(nz, gDz / gLen, 0.20);
+          const mLen = Math.hypot(mixX, mixZ) || 1;
+          u.vx = lerp(u.vx, (mixX / mLen) * jockeySpd, 13.5 * dt);
+          u.vz = lerp(u.vz, (mixZ / mLen) * jockeySpd, 13.5 * dt);
+        } else {
+          // 스틱을 놓아도 적정 간격(2.6m)을 유지하며 백스텝으로 따라감
+          const idealX = lerp(carrier.x, ownGoalX, 0.14);
+          const idealZ = carrier.z * 0.92;
+          const dx = idealX - u.x, dz = idealZ - u.z;
+          const d = Math.hypot(dx, dz);
+          if (d > 0.55) {
+            const autoSpd = Math.min(jockeySpd * 0.82, d * 4.2);
+            u.vx = lerp(u.vx, (dx / d) * autoSpd, 10 * dt);
+            u.vz = lerp(u.vz, (dz / d) * autoSpd, 10 * dt);
+          } else {
+            u.vx *= Math.pow(0.01, dt); u.vz *= Math.pow(0.01, dt);
+          }
+        }
+      } else if (finesseOn) {
+        // ★ v16 메시식 피네스 드리블: 좁은 공간 초민첩 방향 전환 + 촘촘한 발밑 제어!
+        const finesseSpd = (isSoc ? 5.65 : 5.85) * lerp(0.84, 1.16, clamp((drbMul - 0.72) / 0.50, 0, 1));
+        const chargeSpdMul = CHARGE.active ? 0.82 : 1.0;
+        const turnRate = 17.5 * drbMul;
+        const accelRate = 16.0 * drbMul;
+        if (moving && wLen > 0.05) {
+          const nx = worldDx / wLen, nz = worldDz / wLen;
+          // 좌우 선회 방향에 맞춰 상체 페이크 방향 기록
+          const crossTurn = fwdX(u.yaw) * nz - fwdZ(u.yaw) * nx;
+          if (Math.abs(crossTurn) > 0.12) u.finesseSide = Math.sign(crossTurn);
+          u.vx = lerp(u.vx, nx * finesseSpd * chargeSpdMul, Math.min(1, accelRate * dt));
+          u.vz = lerp(u.vz, nz * finesseSpd * chargeSpdMul, Math.min(1, accelRate * dt));
+          u.yaw = lerpAngle(u.yaw, Math.atan2(nx, nz), Math.min(1, turnRate * dt));
+        } else {
+          u.vx *= Math.pow(0.001, dt); u.vz *= Math.pow(0.001, dt);
+        }
+      } else {
+        const ballCarryRetention = hasBall ? clamp(0.91 * lerp(0.90, 1.06, clamp((drbMul - 0.72) / 0.50, 0, 1)), 0.79, 0.98) : 1.0;
+        const walkBase = isSoc ? 4.3 : 4.2;
+        const sprintBase = isSoc ? 10.4 : 11.4;
+        const burstMul = knockBurstActive ? 1.22 : 1.0;
+        const chargeSpdMul = CHARGE.active ? (CHARGE.isLooseCharge ? 0.92 : 0.78) : 1.0;
+        const targetSpd = (sprinting ? sprintBase : walkBase) * spdMul * ballCarryRetention * burstMul * chargeSpdMul;
+
+        const accelRate = (hasBall ? 9.5 * drbMul : 10.5) * (knockBurstActive ? 1.28 : 1.0);
+        const turnRate = (hasBall ? 10.5 * drbMul : 11.5);
+
+        if (moving && wLen > 0.05) {
+          const nx = worldDx / wLen, nz = worldDz / wLen;
+          u.vx = lerp(u.vx, nx * targetSpd, Math.min(1, accelRate * dt));
+          u.vz = lerp(u.vz, nz * targetSpd, Math.min(1, accelRate * dt));
+          if (u.role === 'GK') u.yaw = lerpAngle(u.yaw, Math.atan2(BALL.x - u.x, BALL.z - u.z), 7 * dt);
+          else u.yaw = lerpAngle(u.yaw, Math.atan2(nx, nz), Math.min(1, turnRate * dt));
+        } else if (u.passFollowTimer > 0) {
+          // 패스 직후 자연스럽게 전방으로 한 걸음 따라 들어가는 Give & Go
+          u.vx = lerp(u.vx, fwdX(u.yaw) * 4.4, 8 * dt);
+          u.vz = lerp(u.vz, fwdZ(u.yaw) * 4.4, 8 * dt);
+        } else {
+          u.vx *= Math.pow(0.0015, dt); u.vz *= Math.pow(0.0015, dt);
+          if (CFG.viewMode === 'fps') u.yaw = lerpAngle(u.yaw, STATE.camYaw, 14 * dt);
+          else if (u.role === 'GK') u.yaw = lerpAngle(u.yaw, Math.atan2(BALL.x - u.x, BALL.z - u.z), 6 * dt);
+        }
+      }
+    } else {
+      u.vx *= Math.pow(0.18, dt); u.vz *= Math.pow(0.18, dt);
+    }
+
+    if (!isLockedSpot) {
+      u.x = clamp(u.x + u.vx * dt, -boundX, boundX);
+      u.z = clamp(u.z + u.vz * dt, -boundZ, boundZ);
+    }
+
+    if (CHARGE.active) {
+      const someoneElseOwns = !!(BALL.owner && BALL.owner !== u);
+      if (someoneElseOwns) {
+        cancelCharge();
+      } else {
+        if (BALL.owner === u) CHARGE.isLooseCharge = false;
+        else CHARGE.isLooseCharge = true;
+
+        const baseYaw = (CFG.viewMode === 'fps') ? STATE.camYaw : u.yaw;
+        const curStick = getStickWorldDir(baseYaw);
+        if (curStick.active) {
+          CHARGE.snapDirX = curStick.x;
+          CHARGE.snapDirZ = curStick.z;
+        } else if (CFG.viewMode === 'fps') {
+          CHARGE.snapDirX = fwdX(STATE.camYaw);
+          CHARGE.snapDirZ = fwdZ(STATE.camYaw);
+        }
+        if (CHARGE.type === 'shoot' && u.role !== 'GK') {
+          const liveAim = computeAssistedShootDir(u);
+          CHARGE.curveDir = computeCrossCornerCurveSign(u, liveAim);
+        }
+        CHARGE.value = clamp(CHARGE.value + CHARGE.rate * dt, 0, 1);
+        updateGaugeUI();
+        if (CHARGE.value >= 1.0 && CHARGE.type === 'shoot') releaseCharge('shoot');
+      }
+    }
+
+    if (CFG.autoCam && !INPUT.dragCamActive && !INPUT.keys['q'] && !INPUT.keys['e']) {
+      const targetYaw = (u.role === 'GK' || jockeyOn) ? Math.atan2(BALL.x - u.x, BALL.z - u.z) : u.yaw;
+      const followRate = jockeyOn ? 4.2 : (moving ? 2.6 : 3.8);
+      STATE.camYaw = lerpAngle(STATE.camYaw, targetYaw, followRate * dt);
+    }
+
+    if ((BALL.owner === u || (!BALL.owner && isUserAttackControl())) && STATE.screen === 'play') {
+      const isLongPreview = CHARGE.active && CHARGE.type === 'pass' && CHARGE.specialUp;
+      const aim = computePassAimAndTarget(u, CHARGE.active, isLongPreview);
+      STATE.passTargetId = aim.mate ? aim.mate.id : null;
+      STATE.passAimDir.x = aim.mate ? (aim.mate.x - u.x) : aim.dirX;
+      STATE.passAimDir.z = aim.mate ? (aim.mate.z - u.z) : aim.dirZ;
+    } else {
+      STATE.passTargetId = null;
+    }
+
+    const baseFov = COURT.baseFov || 64;
+    const desiredFov = isWindingUp
+      ? (baseFov - 2.0)
+      : (finesseOn ? (baseFov - 1.5) : (knockBurstActive ? (baseFov + 5.5) : (sprinting ? (baseFov + 3.6) : baseFov)));
+    if (Math.abs(camera.fov - desiredFov) > 0.08) {
+      camera.fov = lerp(camera.fov, desiredFov, 5.2 * dt);
+      camera.updateProjectionMatrix();
+    }
+  }
+
+  /* ==================== 15. ★ v16 GK 선입력(Pre-shift) · 경합 군집 완화 · 김민재식 AI 수비 ==================== */
+  function triggerGKDive(gk, targetZ, targetY) {
+    const goalSide = gk.team === 'B' ? -1 : 1;
+    const dz = targetZ - gk.z;
+    const worldDirZ = Math.sign(dz || 1);
+    const localSide = (gk.team === 'B' ? 1 : -1) * worldDirZ;
+
+    const style = targetY < 0.92 ? 'low' : (targetY > 2.05 ? 'high' : 'mid');
+    gk.diveStyle = style;
+    gk.diveDur = style === 'high' ? 0.62 : (style === 'low' ? 0.54 : 0.58);
+    gk.diveTimer = gk.diveDur;
+    gk.diveRecoverDur = 0.52;
+    gk.diveRecover = gk.diveRecoverDur;
+    gk.diveCd = 1.12;
+    gk.diveDir = localSide;
+    gk.diveHeight = style === 'low'
+      ? 0.14
+      : (style === 'high' ? clamp(targetY * 0.44, 0.92, 1.48) : clamp(targetY * 0.36, 0.38, 0.98));
+    gk.vx = -goalSide * 0.34;
+    gk.vz = worldDirZ * clamp(Math.abs(dz) * 2.95, 6.0, 11.8);
+    gk.yaw = gk.team === 'B' ? Math.PI / 2 : -Math.PI / 2;
+  }
+
+  // ★ v16 GK 선입력(Pre-shift): 상대 슈터가 차지/윈드업 중이면 슛 발사 한 박자 전에 예상 벡터 쪽으로 미리 스텝 이동!
+  function computeBalancedGKHomePos(gk) {
+    const isBlue = gk.team === 'B';
+    const goalX = isBlue ? -COURT.hw : COURT.hw;
+    const fwdSign = isBlue ? 1 : -1;
+    const gw = COURT.goalHalfW;
+
+    const carrier = BALL.owner;
+    const srcX = carrier ? carrier.x : BALL.x;
+    const srcZ = carrier ? carrier.z : BALL.z;
+    const distFromGoal = Math.max(1.5, Math.abs(srcX - goalX));
+
+    const stepOut = clamp(lerp(3.5, 1.15, clamp((distFromGoal - 7.5) / 26.0, 0, 1)), 1.15, 3.5);
+    const standX = goalX + fwdSign * stepOut;
+
+    const ldx = goalX - srcX, ldz = -gw - srcZ;
+    const rdx = goalX - srcX, rdz =  gw - srcZ;
+    const lLen = Math.hypot(ldx, ldz) || 1;
+    const rLen = Math.hypot(rdx, rdz) || 1;
+    const bx = ldx / lLen + rdx / rLen;
+    const bz = ldz / lLen + rdz / rLen;
+
+    let bisZ = 0;
+    if (Math.abs(bx) > 0.08) {
+      const tLine = clamp((standX - srcX) / bx, 0, COURT.hw * 1.5);
+      bisZ = srcZ + bz * tLine;
+    } else {
+      bisZ = srcZ * 0.25;
+    }
+
+    // 상대 슈터가 슛 차지/파워슛 준비 중일 때 바라보는 벡터를 읽어 0.25~0.55m 미리 선이동
+    let preShift = 0;
+    if (carrier && carrier.team !== gk.team && distFromGoal < 56) {
+      const shooterCharging = (carrier.id === STATE.userIdx && ((CHARGE.active && CHARGE.type === 'shoot') || !!STATE.powerWindup)) || carrier.windupAnim > 0;
+      if (shooterCharging) {
+        const sfx = fwdX(carrier.yaw), sfz = fwdZ(carrier.yaw);
+        if (sfx * (-fwdSign) > 0.15) {
+          const tEst = clamp((goalX - carrier.x) / sfx, 1.0, 56.0);
+          const aimZEst = clamp(carrier.z + sfz * tEst, -gw * 0.85, gw * 0.85);
+          preShift = clamp((aimZEst - bisZ) * 0.34, -0.95, 0.95);
+        }
+      }
+    }
+    gk.gkPreShiftZ = lerp(gk.gkPreShiftZ || 0, preShift, 0.18);
+
+    const nearBias = clamp(srcZ * 0.04, -0.45, 0.45);
+    const maxShift = gw * 0.64;
+    const balancedZ = clamp(bisZ * 0.84 + nearBias + gk.gkPreShiftZ, -maxShift, maxShift);
+    return { x: standX, z: balancedZ };
+  }
+
+  function predictBallToGKLine(gkX, isBlue) {
+    const dirToGoal = isBlue ? -1 : 1;
+    let x = BALL.x, y = BALL.y, z = BALL.z;
+    let vx = BALL.vx, vy = BALL.vy, vz = BALL.vz;
+    let sp = BALL.spinY;
+    const dragBase = BALL.isKnuckle ? 0.948 : (BALL.isLongPassBall ? 0.915 : (STATE.shotPowerTag === 'power' ? 0.91 : 0.87));
+    const grav = BALL.isLongPassBall ? (GRAVITY * 0.90) : GRAVITY;
+    const stepDt = 0.045;
+    let t = 0;
+
+    for (let i = 0; i < 100; i++) {
+      const px = x, py = y, pz = z;
+      if (Math.abs(sp) > 0.08) {
+        const spdXZ = Math.hypot(vx, vz);
+        if (spdXZ > 2.0) {
+          const nx = vx / spdXZ, nz = vz / spdXZ;
+          const acc = sp * (y > BALL.r + 0.05 ? 1.15 : 0.44);
+          vx += (-nz) * acc * stepDt;
+          vz += (nx) * acc * stepDt;
+        }
+        sp *= Math.pow(y > BALL.r + 0.05 ? 0.74 : 0.32, stepDt);
+      }
+      vy -= grav * stepDt;
+      if (y > BALL.r + 0.05) {
+        const dr = Math.pow(dragBase, stepDt);
+        vx *= dr; vz *= dr;
+      } else {
+        const gf = Math.pow(BALL.isDrivenPass ? 0.84 : (COURT.indoor ? 0.56 : 0.62), stepDt);
+        vx *= gf; vz *= gf;
+      }
+      x += vx * stepDt;
+      y += vy * stepDt;
+      z += vz * stepDt;
+      if (y < BALL.r) {
+        y = BALL.r;
+        vy = vy < -2.4 ? -vy * 0.38 : 0;
+      }
+      t += stepDt;
+
+      if ((x - gkX) * dirToGoal >= 0) {
+        const frac = clamp((gkX - px) / ((x - px) || (dirToGoal * 0.0001)), 0, 1);
+        return {
+          hit: true,
+          tHit: Math.max(0.02, t - stepDt * (1 - frac)),
+          predZ: pz + (z - pz) * frac,
+          predY: Math.max(BALL.r, py + (y - py) * frac)
+        };
+      }
+      if (vx * dirToGoal <= 0.6) break;
+    }
+    return { hit: false, tHit: 99, predZ: 0, predY: BALL.r };
+  }
+
+  function updateBallDropPrediction() {
+    if (BALL.owner || BALL.insideGoal !== 0 || BALL.y <= BALL.r + 0.52) {
+      STATE.ballDrop.active = false;
+      return;
+    }
+    let x = BALL.x, y = BALL.y, z = BALL.z;
+    let vx = BALL.vx, vy = BALL.vy, vz = BALL.vz;
+    let sp = BALL.spinY;
+    const dragBase = BALL.isKnuckle ? 0.948 : (BALL.isLongPassBall ? 0.915 : (STATE.shotPowerTag === 'power' ? 0.91 : 0.87));
+    const grav = BALL.isLongPassBall ? (GRAVITY * 0.90) : GRAVITY;
+    const stepDt = 0.05;
+    let t = 0;
+
+    for (let i = 0; i < 80; i++) {
+      const px = x, py = y, pz = z;
+      if (Math.abs(sp) > 0.08) {
+        const spdXZ = Math.hypot(vx, vz);
+        if (spdXZ > 2.0) {
+          const nx = vx / spdXZ, nz = vz / spdXZ;
+          vx += (-nz) * (sp * 1.15) * stepDt;
+          vz += (nx) * (sp * 1.15) * stepDt;
+        }
+        sp *= Math.pow(0.74, stepDt);
+      }
+      vy -= grav * stepDt;
+      const dr = Math.pow(dragBase, stepDt);
+      vx *= dr; vz *= dr;
+      x += vx * stepDt;
+      y += vy * stepDt;
+      z += vz * stepDt;
+      t += stepDt;
+
+      if (y <= BALL.r) {
+        const frac = clamp((py - BALL.r) / Math.max(0.001, py - y), 0, 1);
+        const dropX = px + (x - px) * frac;
+        const dropZ = pz + (z - pz) * frac;
+        if (Math.abs(dropX) <= COURT.hw + 2.0 && Math.abs(dropZ) <= COURT.hh + 2.0) {
+          STATE.ballDrop.x = dropX;
+          STATE.ballDrop.z = dropZ;
+          STATE.ballDrop.t = Math.max(0.01, t - stepDt * (1 - frac));
+          STATE.ballDrop.active = true;
+        } else {
+          STATE.ballDrop.active = false;
+        }
+        return;
+      }
+    }
+    STATE.ballDrop.active = false;
+  }
+
+  function updateGoalkeeperAI(gk, dt) {
+    const isBlue = gk.team === 'B';
+    const goalX = isBlue ? -COURT.hw : COURT.hw;
+    const isSoc = (STATE.activeSport === 'soccer');
+    gk.yaw = isBlue ? Math.PI / 2 : -Math.PI / 2;
+
+    if (gk.diveTimer > 0) {
+      gk.diveTimer -= dt;
+      gk.vz *= Math.pow(0.26, dt); gk.vx *= Math.pow(0.25, dt);
+      gk.x = clamp(gk.x + gk.vx * dt, -COURT.hw + 0.5, COURT.hw - 0.5);
+      gk.z = clamp(gk.z + gk.vz * dt, -COURT.goalHalfW - 1.35, COURT.goalHalfW + 1.35);
+      return;
+    }
+    if (gk.diveRecover > 0) { gk.diveRecover -= dt; gk.vx *= 0.8; gk.vz *= 0.8; return; }
+    if (gk.gkReboundStun > 0) { gk.vx *= 0.78; gk.vz *= 0.78; return; }
+
+    if (STATE.matchPhase === 'goalkick' && STATE.setpiece && STATE.setpiece.takerId === gk.id) {
+      STATE.setpiece.timer -= dt;
+      if (STATE.setpiece.timer <= 0) executeSetpieceKick(gk, 0.72, true);
+      return;
+    }
+    if (STATE.matchPhase === 'pk') return;
+
+    if (BALL.owner === gk) {
+      gk.vx = 0; gk.vz = 0; gk.aiCd -= dt;
+      if (gk.aiCd <= 0) {
+        if (STATE.screen === 'practice') {
+          const u = PLAYERS[0];
+          if (u && u !== gk) {
+            launchBall(gk, u.x - gk.x, u.z - gk.z, isSoc ? 26.0 : 19.5, isSoc ? 11.2 : 4.2, 0);
+            markPassTransition(gk, u, isSoc, false);
+          }
+          gk.aiCd = 0.8;
+          return;
+        }
+        const bestMate = chooseBestPassTarget(gk, true, 99);
+        if (bestMate) {
+          const d = dist2D(gk.x, gk.z, bestMate.x, bestMate.z);
+          const isLob = d > 22;
+          const upVy = isLob ? (isSoc ? clamp(11.6 + d * 0.08, 12.0, 16.2) : clamp(7.2 + d * 0.10, 7.6, 10.6)) : 3.0;
+          const tFlight = Math.max(0.60, (upVy * 2) / GRAVITY);
+          const spd = isLob ? clamp(d / (tFlight * 0.86), 16.5, isSoc ? 40.0 : 28.0) : clamp(14.0 + d * 0.54, 15.0, 26.5);
+          bestMate.pickupLock = 0;
+          launchBall(gk, bestMate.x - gk.x, bestMate.z - gk.z, spd, upVy, 0);
+          markPassTransition(gk, bestMate, isLob, false);
+          BALL.kickCooldown = 0.08;
+        } else {
+          executeGKClear(gk, 0.68);
+        }
+        gk.aiCd = 0.65;
+      }
+      return;
+    }
+
+    const homePos = computeBalancedGKHomePos(gk);
+    let desiredX = homePos.x;
+    let desiredZ = homePos.z;
+    let moveMaxSpd = 7.6;
+
+    const ballMovingToGoal = isBlue ? (BALL.vx < -1.4) : (BALL.vx > 1.4);
+    if (!BALL.owner && BALL.insideGoal === 0 && ballMovingToGoal) {
+      const distX = Math.abs(gk.x - BALL.x);
+
+      if (gk.gkLastShotTag !== STATE.shotSeq) {
+        gk.gkLastShotTag = STATE.shotSeq;
+        const nearThresh = isSoc ? 15.0 : 8.5;
+        if (distX < nearThresh) {
+          gk.gkNearDelay = clamp(lerp(0.24, 0.08, distX / nearThresh), 0.08, 0.24);
+        } else {
+          gk.gkNearDelay = 0.0; // ★ v16 중·장거리 슛은 반응 지연 0으로 즉시 스텝 선행!
+        }
+      }
+      if (gk.gkNearDelay > 0) gk.gkNearDelay = Math.max(0, gk.gkNearDelay - dt);
+
+      const pred = predictBallToGKLine(gk.x, isBlue);
+      if (pred.hit && pred.tHit < 4.8) {
+        const ballSpd = Math.hypot(BALL.vx, BALL.vz);
+        const predZRaw = pred.predZ;
+        const predY = pred.predY;
+        const tHit = pred.tHit;
+
+        if (Math.abs(predZRaw) <= COURT.goalHalfW + 1.40 && predY <= COURT.goalH + 1.50) {
+          const clampedPredZ = clamp(predZRaw, -COURT.goalHalfW + 0.28, COURT.goalHalfW - 0.28);
+          const absDz = Math.abs(predZRaw - gk.z);
+          const isCenterShot = absDz <= 0.80;
+          const isWeakShot = ballSpd < 16.5;
+          const isCornerShot = Math.abs(predZRaw) > COURT.goalHalfW * 0.62;
+          const isNearShot = BALL.shotOriginDist < (isSoc ? 15.5 : 9.0);
+          const isFarShot = BALL.shotOriginDist >= (isSoc ? 26.0 : 14.0);
+          const isUltraFarShot = BALL.shotOriginDist >= (isSoc ? 36.0 : 18.5);
+
+          if (BALL.isChipBall && predY > 1.95) {
+            desiredX = goalX + (isBlue ? 0.55 : -0.55);
+            desiredZ = clampedPredZ;
+            moveMaxSpd = 8.2;
+            if (tHit < 0.44 && absDz < 1.55) gk.gkChipJumpAnim = 0.48;
+          } else if (tHit > 0.62) {
+            // ★ v16 원거리 슛 비행 중 초고속 스텝 선행 이동으로 도달 지점 선점
+            desiredZ = clampedPredZ;
+            desiredX = lerp(homePos.x, goalX + (isBlue ? 1.05 : -1.05), isUltraFarShot ? 0.72 : 0.48);
+            moveMaxSpd = isUltraFarShot ? 10.6 : (isFarShot ? 9.6 : 8.5);
+          } else if (isNearShot && predY < 0.62 && absDz > 0.45 && absDz < 1.35 && gk.gkNearDelay <= 0 && tHit < 0.34) {
+            desiredZ = clampedPredZ;
+            const localSide = (isBlue ? 1 : -1) * Math.sign(predZRaw - gk.z || 1);
+            gk.gkKickSaveDir = localSide;
+            gk.gkKickSaveAnim = 0.42;
+            moveMaxSpd = 7.4;
+          } else if (isCenterShot || isWeakShot || (isUltraFarShot && absDz < 1.25)) {
+            desiredZ = clampedPredZ;
+            moveMaxSpd = isUltraFarShot ? 10.2 : 8.8;
+            if (isWeakShot && distX < 6.0 && Math.abs(BALL.z) < COURT.goalHalfW + 1.5) {
+              desiredX = lerp(homePos.x, clamp(BALL.x, goalX + (isBlue ? 1.1 : -6.2), goalX + (isBlue ? 6.2 : -1.1)), 0.40);
+            }
+            if (gk.gkNearDelay <= 0 && tHit < 0.40 && absDz < 1.12) {
+              const localSide = (isBlue ? 1 : -1) * Math.sign(predZRaw - gk.z || 1);
+              if ((isUltraFarShot || ballSpd < 22.5) && predY < 2.35 && !BALL.isKnuckle) gk.catchAnim = 0.42;
+              else { gk.saveHand = localSide >= 0 ? 1 : -1; gk.saveAnim = 0.42; }
+            }
+          } else if (gk.gkNearDelay <= 0 && gk.diveCd <= 0) {
+            const isPowerOrCurve = (STATE.shotPowerTag === 'power' || STATE.shotPowerTag === 'curve' || BALL.isKnuckle);
+            let diveProb;
+            if (isUltraFarShot) diveProb = 0.98;
+            else if (isFarShot) diveProb = BALL.isKnuckle ? 0.90 : 0.94;
+            else if (isNearShot && isCornerShot) diveProb = 0.38;
+            else if (isNearShot) diveProb = 0.58;
+            else diveProb = isCornerShot ? 0.74 : (isPowerOrCurve ? 0.78 : 0.86);
+
+            if (Math.random() < diveProb) {
+              const errMag = isUltraFarShot ? 0.16 : (isFarShot ? 0.36 : (BALL.isKnuckle ? 0.96 : (isPowerOrCurve ? 0.82 : 0.48)));
+              const aimErr = (Math.random() - 0.5) * errMag;
+              triggerGKDive(gk, clamp(predZRaw + aimErr, -COURT.goalHalfW, COURT.goalHalfW), clamp(predY, 0.28, COURT.goalH));
+              return;
+            } else {
+              desiredZ = clampedPredZ;
+              moveMaxSpd = isNearShot ? 5.2 : 8.2;
+              gk.diveCd = 0.30;
+            }
+          } else {
+            desiredZ = clampedPredZ;
+            moveMaxSpd = isNearShot ? 5.6 : 9.2;
+          }
+        }
+      }
+    } else {
+      const ballInOwnBox = isInPenaltyBox(BALL.x, BALL.z, gk.team);
+      const ballSlow = Math.hypot(BALL.vx, BALL.vz) < 7.5;
+      if (!BALL.owner && BALL.insideGoal === 0 && ballInOwnBox && ballSlow && STATE.screen === 'play') {
+        desiredX = BALL.x; desiredZ = BALL.z; moveMaxSpd = 7.8;
+      }
+    }
+
+    const dx = desiredX - gk.x, dz = desiredZ - gk.z;
+    const d = Math.hypot(dx, dz);
+    if (d > 0.08) {
+      const spd = Math.min(moveMaxSpd, d * 6.0);
+      gk.vx = (dx / d) * spd; gk.vz = (dz / d) * spd;
+    } else {
+      gk.vx *= 0.68; gk.vz *= 0.68;
+    }
+    gk.x = clamp(gk.x + gk.vx * dt, -COURT.hw + 0.55, COURT.hw - 0.55);
+    gk.z = clamp(gk.z + gk.vz * dt, -COURT.hh + 0.75, COURT.hh - 0.75);
+  }
+
+  // ★ v16 경합 군집 방지: 볼 반경 내 압박/커버를 팀당 2명(presser 1 + cover_lane 1)으로 엄격 제한
+  function updateTacticalRoles(dt) {
+    if (STATE.screen !== 'play') return;
+    STATE.defRoles.timer -= dt;
+    if (STATE.defRoles.timer > 0) return;
+    STATE.defRoles.timer = 0.14;
+
+    ['B', 'R'].forEach(team => {
+      const defMap = new Map();
+      const atkMap = new Map();
+      const isBlue = (team === 'B');
+      const atkDir = isBlue ? 1 : -1;
+      const enemyGoalX = atkDir * COURT.hw;
+      const candidates = PLAYERS.filter(p => p.team === team && p.role !== 'GK' && !(isBlue && p.id === STATE.userIdx));
+      if (!candidates.length) {
+        STATE.defRoles[team] = defMap;
+        STATE.atkRoles[team] = atkMap;
+        return;
+      }
+
+      const refX = STATE.ballDrop.active && !BALL.owner ? STATE.ballDrop.x : BALL.x;
+      const refZ = STATE.ballDrop.active && !BALL.owner ? STATE.ballDrop.z : BALL.z;
+      const sortedByBall = [...candidates].sort((a, b) => dist2D(a.x, a.z, refX, refZ) - dist2D(b.x, b.z, refX, refZ));
+
+      // 유저가 이미 볼 반경 5m 안에서 수비 중이면 AI는 presser를 겸하지 않고 cover_lane으로 전환(중원 군집 방지)
+      const u = getUser();
+      const userNearBall = isBlue && u && u.role !== 'GK' && dist2D(u.x, u.z, refX, refZ) < 5.5 && BALL.owner && BALL.owner.team !== 'B';
+
+      if (userNearBall) {
+        defMap.set(sortedByBall[0].id, 'cover_lane');
+      } else {
+        defMap.set(sortedByBall[0].id, 'presser');
+        if (sortedByBall.length >= 3) {
+          defMap.set(sortedByBall[1].id, 'cover_lane');
+        }
+      }
+
+      const ballDeepInOwnBox = isBlue ? (BALL.x < -COURT.hw + COURT.penW * 1.1) : (BALL.x > COURT.hw - COURT.penW * 1.1);
+      if (candidates.length >= 3 && !ballDeepInOwnBox) {
+        const fwList = candidates
+          .filter(p => p.group === 'FW' && !defMap.has(p.id))
+          .sort((a, b) => (b.x - a.x) * atkDir);
+        if (fwList[0]) defMap.set(fwList[0].id, 'outlet');
+      }
+
+      const carrier = BALL.owner && BALL.owner.team === team ? BALL.owner : null;
+      const offBall = candidates.filter(p => p !== carrier);
+      const attackers = offBall.filter(p => p.group === 'FW' || p.group === 'MF')
+        .sort((a, b) => dist2D(a.x, a.z, enemyGoalX, 0) - dist2D(b.x, b.z, enemyGoalX, 0));
+
+      if (attackers[0]) atkMap.set(attackers[0].id, 'box_crash_1');
+      if (attackers[1] && offBall.length >= 4) atkMap.set(attackers[1].id, 'box_crash_2');
+      if (attackers[2]) atkMap.set(attackers[2].id, 'halfspace');
+      if (attackers[3]) atkMap.set(attackers[3].id, 'second_ball');
+
+      const defenders = offBall.filter(p => p.group === 'DF');
+      if (defenders[0]) atkMap.set(defenders[0].id, 'rest_def');
+
+      STATE.defRoles[team] = defMap;
+      STATE.atkRoles[team] = atkMap;
+    });
+  }
+
+  function chooseBestPassTarget(passer, allowLong = false, passerNearestOpp = 99) {
+    const isBlue = passer.team === 'B';
+    const atkDir = isBlue ? 1 : -1;
+    const style = TEAM_BUILDUP_STYLE[passer.team] || TEAM_BUILDUP_STYLE.B;
+    const opp = PLAYERS.filter(m => m.team !== passer.team);
+    opp.sort((a, b) => isBlue ? (b.x - a.x) : (a.x - b.x));
+    const offLine = opp[1] ? opp[1].x : 0;
+    const u = getUser();
+
+    let best = null, bestScore = -999;
+    const maxDist = allowLong ? COURT.hw * 1.15 : COURT.hw * 0.78;
+    const underHeavyPress = passerNearestOpp < 2.6;
+
+    PLAYERS.forEach(m => {
+      if (m.team !== passer.team || m === passer || m.role === 'GK') return;
+      const d = dist2D(passer.x, passer.z, m.x, m.z);
+      if (d < 2.8 || d > maxDist) return;
+
+      if (m.id === BALL.lastPasserId && BALL.passAge < 2.2) return;
+
+      if (isSoccerMatch()) {
+        if (isBlue && m.x > 1.0 && m.x > offLine + 0.25) return;
+        if (!isBlue && m.x < -1.0 && m.x < offLine - 0.25) return;
+      }
+
+      let minOppD = 99;
+      let lanePenalty = 0;
+      const isLob = d > 24;
+      opp.forEach(o => {
+        const od = dist2D(m.x, m.z, o.x, o.z);
+        if (od < minOppD) minOppD = od;
+        if (!isLob) {
+          const seg = segmentPointDist2D(passer.x, passer.z, m.x, m.z, o.x, o.z);
+          if (seg.t > 0.08 && seg.t < 0.94 && seg.dist < 2.15) {
+            lanePenalty += (2.15 - seg.dist) * 2.5;
+          }
+        }
+      });
+
+      const forwardGain = (m.x - passer.x) * atkDir;
+
+      let score = forwardGain * style.forwardWeight;
+      if (forwardGain < -1.5) {
+        score -= underHeavyPress ? 9.0 : 20.0;
+      } else if (forwardGain < 0.5) {
+        score -= underHeavyPress ? 2.5 : 7.5;
+      }
+
+      if (d < 4.5 && forwardGain <= 1.2) score -= 9.5;
+
+      score += Math.min(minOppD, 14.0) * 0.95;
+      if (Math.abs(m.z) > COURT.hh * 0.36 && forwardGain > 0) score += style.wingBonus;
+      if (m.group === 'FW' && forwardGain > 0.5) score += 3.8;
+      if (m.aiSupportBoost > 0 && forwardGain > 0) score += 2.2;
+
+      if (isBlue && m === u && u.role !== 'GK' && forwardGain > -1.2) score += 5.4;
+
+      score -= d * 0.09 + lanePenalty;
+
+      if (score > bestScore) { bestScore = score; best = m; }
+    });
+
+    return bestScore > 2.0 ? best : null;
+  }
+
+  function updateFieldAI(p, dt) {
+    if (STATE.screen === 'practice') return;
+
+    const isBlue = p.team === 'B';
+    const atkDir = isBlue ? 1 : -1;
+    const style = TEAM_BUILDUP_STYLE[p.team] || TEAM_BUILDUP_STYLE.B;
+    const enemyGoalX = atkDir * COURT.hw;
+    const ownGoalX = -atkDir * COURT.hw;
+    const teamHasBall = BALL.owner && BALL.owner.team === p.team;
+    const isSoc = (STATE.activeSport === 'soccer');
+    const boundX = getPlayerBoundX();
+    const boundZ = getPlayerBoundZ();
+
+    const aiJogSpd = isSoc ? 6.0 : 6.4;
+    const aiSprintSpd = isSoc ? (p.group === 'FW' ? 10.1 : 9.6) : (p.group === 'FW' ? 10.9 : 10.4);
+
+    if (STATE.matchPhase === 'pk') { p.vx = 0; p.vz = 0; p.aiSprinting = false; p.jockeyActive = false; return; }
+
+    if ((STATE.matchPhase === 'throwin' || STATE.matchPhase === 'goalkick' || STATE.matchPhase === 'corner') && STATE.setpiece) {
+      p.vx *= 0.8; p.vz *= 0.8; p.aiSprinting = false; p.jockeyActive = false;
+      if (STATE.setpiece.takerId === p.id) {
+        STATE.setpiece.timer -= dt;
+        if (STATE.setpiece.timer <= 0) executeSetpieceKick(p, 0.60, STATE.matchPhase === 'corner');
+      }
+      return;
+    }
+
+    if (STATE.matchPhase === 'kickoffPass') {
+      p.vx *= 0.8; p.vz *= 0.8; p.aiSprinting = false; p.jockeyActive = false;
+      if (BALL.owner === p) {
+        p.aiCd -= dt;
+        if (p.aiCd <= 0) {
+          const mate = PLAYERS.find(m => m.team === p.team && m !== p && m.role !== 'GK');
+          if (mate) {
+            mate.pickupLock = 0;
+            launchBall(p, mate.x - p.x, mate.z - p.z, 15.5, 0.65, 0);
+            markPassTransition(p, mate, false, false);
+            BALL.kickCooldown = 0.08;
+          } else {
+            launchBall(p, atkDir, 0, 14.5, 0.65, 0);
+          }
+          STATE.matchPhase = 'playing';
+          STATE.kickoffGrace = 1.65;
+          showBanner('⚽ PLAY ON!', '', 0.85, p.team === 'B' ? '#4ade80' : '#f87171');
+        }
+      }
+      return;
+    }
+
+    // 3단계 슬라이딩 태클 진행 중
+    if (stepSlideTacklePhysics(p, dt)) {
+      p.aiSprinting = false;
+      p.jockeyActive = false;
+      return;
+    }
+
+    if (p.stunTimer > 0) { p.vx *= 0.85; p.vz *= 0.85; p.aiSprinting = false; p.jockeyActive = false; return; }
+
+    if (!BALL.owner && BALL.isCornerCross && BALL.y > 1.15 && BALL.y < 3.1 && p.pickupLock <= 0) {
+      const dCross = dist2D(p.x, p.z, BALL.x, BALL.z);
+      if (dCross < 2.2) {
+        p.jumpDur = 0.45; p.jumpAnim = 0.45; p.jumpH = clamp(BALL.y - 1.1, 0.55, 1.2);
+        if (p.team === BALL.lastTouchTeam) {
+          const aimZ = (Math.random() - 0.5) * (COURT.goalHalfW * 1.5);
+          STATE.shotPowerTag = 'power';
+          launchBall(p, enemyGoalX - p.x, aimZ - p.z, 25.5, 1.4, 0, BALL.y);
+          showBanner('💥 AI 코너킥 헤딩!', '', 0.85, p.team === 'B' ? '#fde047' : '#f87171');
+        } else {
+          launchBall(p, atkDir, (Math.random() - 0.5) * 0.9, 21.5, 5.4, 0, BALL.y);
+          showBanner('🛡️ 헤딩 클리어!', '', 0.75, '#94a3b8');
+        }
+        return;
+      }
+    }
+
+    // 공 소유 AI
+    if (BALL.owner === p) {
+      p.jockeyActive = false;
+      p.aiCd -= dt;
+      const distGoal = dist2D(p.x, p.z, enemyGoalX, 0);
+      const shootRange = isSoc ? 27.0 : Math.min(17.5, COURT.hw * 0.76);
+
+      if (distGoal < shootRange && p.aiCd <= 0) {
+        const aimZ = (Math.random() - 0.5) * (COURT.goalHalfW * 1.60);
+        const pwr = 0.44 + Math.random() * 0.36;
+        const spd = lerp(20.0, 29.5, pwr) * (isSoc ? 1.14 : 1.0);
+        const vy = lerp(4.2, 9.4, pwr);
+        const isCurve = Math.random() < 0.28;
+        let dx = enemyGoalX - p.x, dz = aimZ - p.z;
+        const dLen = Math.hypot(dx, dz) || 1;
+        dx /= dLen; dz /= dLen;
+        let spinVal = 0;
+        if (isCurve) {
+          const cDir = computeCrossCornerCurveSign(p, { targetGoalZ: aimZ });
+          const crvScale = getCurveScaleFor(p);
+          spinVal = cDir * 19.0 * crvScale;
+          const solved = solveCurvedAimToGoal(p.x, p.z, enemyGoalX, aimZ, spd, spinVal, 0.87);
+          dx = solved.x; dz = solved.z;
+        }
+        STATE.offsideCheck = null;
+        STATE.shotPowerTag = isCurve ? 'curve' : 'normal';
+        launchBall(p, dx, dz, spd, vy, spinVal);
+        p.aiCd = 0.72;
+        return;
+      }
+
+      let nearestOpp = 99;
+      let nearestOppObj = null;
+      PLAYERS.forEach(o => {
+        if (o.team !== p.team) {
+          const od = dist2D(p.x, p.z, o.x, o.z);
+          if (od < nearestOpp) { nearestOpp = od; nearestOppObj = o; }
+        }
+      });
+
+      const basePassChance = p.group === 'DF' ? 0.068 : (p.group === 'MF' ? 0.048 : 0.024);
+      const wantPass = (p.aiCd <= 0) && (
+        nearestOpp < 2.35 ||
+        (p.aiHoldTimer <= 0 && (nearestOpp < 4.2 || Math.random() < basePassChance * style.passChanceMul))
+      );
+
+      if (wantPass) {
+        const tgt = chooseBestPassTarget(p, p.group === 'DF' || p.group === 'MF', nearestOpp);
+        if (tgt) {
+          const d = dist2D(p.x, p.z, tgt.x, tgt.z);
+          const isLob = d > 25;
+          const isDriven = !isLob && d > 11 && d <= 24 && Math.random() < 0.42;
+          const forwardGain = (tgt.x - p.x) * atkDir;
+          tgt.pickupLock = 0;
+          registerOffsideSnapshot(p);
+          STATE.shotPowerTag = 'normal';
+          if (isLob) {
+            const upVy = isSoc ? clamp(11.4 + d * 0.08, 11.8, 16.0) : clamp(7.8 + d * 0.09, 8.0, 10.6);
+            const tFlight = Math.max(0.65, (upVy * 2) / GRAVITY);
+            const tx = clamp(tgt.x + tgt.vx * tFlight * 0.42 + atkDir * 1.8, -COURT.hw + 2, COURT.hw - 2);
+            const tz = clamp(tgt.z + tgt.vz * tFlight * 0.42, -COURT.hh + 2, COURT.hh - 2);
+            const td = dist2D(p.x, p.z, tx, tz) || 1;
+            launchBall(p, tx - p.x, tz - p.z, clamp(td / (tFlight * 0.86), 16.5, isSoc ? 40.0 : 28.0), upVy, 0);
+            markPassTransition(p, tgt, true, false);
+          } else if (isDriven) {
+            const tx = clamp(tgt.x + tgt.vx * 0.14 + atkDir * 1.2, -COURT.hw + 1.5, COURT.hw - 1.5);
+            const tz = clamp(tgt.z + tgt.vz * 0.14, -COURT.hh + 1.5, COURT.hh - 1.5);
+            launchBall(p, tx - p.x, tz - p.z, clamp(19.5 + d * 0.46, 20.5, 32.0), 0.24, 0, BALL.r + 0.02);
+            p.drivenKickAnim = 0.26;
+            markPassTransition(p, tgt, false, true);
+          } else {
+            const leadAhead = forwardGain > 2.0 ? atkDir * 1.6 : 0;
+            const tx = clamp(tgt.x + tgt.vx * 0.16 + leadAhead, -COURT.hw + 1.5, COURT.hw - 1.5);
+            const tz = clamp(tgt.z + tgt.vz * 0.16, -COURT.hh + 1.5, COURT.hh - 1.5);
+            launchBall(p, tx - p.x, tz - p.z, clamp(12.5 + d * 0.56, 14.0, 27.5), 0.80, 0);
+            markPassTransition(p, tgt, false, false);
+          }
+          BALL.kickCooldown = 0.08;
+          p.aiCd = 0.85;
+          return;
+        }
+      }
+
+      const wantCarrySprint = STATE.kickoffGrace <= 0 && (nearestOpp > 2.8 || distGoal < 40) && p.stamina > (p.aiSprinting ? 6 : 22);
+      p.aiSprinting = wantCarrySprint;
+      if (p.aiSprinting) p.stamina = Math.max(0, p.stamina - STAMINA_DRAIN_60S * 0.90 * dt);
+      else p.stamina = Math.min(100, p.stamina + 6.0 * dt);
+
+      const tx = enemyGoalX - atkDir * (p.group === 'FW' ? 5.5 : 11.5);
+      let tz = clamp(p.z * 0.78, -COURT.hh * 0.68, COURT.hh * 0.68);
+      if (nearestOppObj && nearestOpp < 4.5 && ((nearestOppObj.x - p.x) * atkDir) > -0.5) {
+        const evadeZ = (p.z >= nearestOppObj.z) ? 4.2 : -4.2;
+        tz = clamp(p.z + evadeZ, -COURT.hh + 2.0, COURT.hh - 2.0);
+      }
+      const dx = tx - p.x, dz = tz - p.z;
+      const d = Math.hypot(dx, dz) || 1;
+      const carrySpd = p.aiSprinting ? (aiSprintSpd * 0.94) : (aiJogSpd * 1.05);
+      p.vx = lerp(p.vx, (dx / d) * carrySpd, 6.8 * dt);
+      p.vz = lerp(p.vz, (dz / d) * carrySpd, 6.8 * dt);
+      p.yaw = lerpAngle(p.yaw, Math.atan2(p.vx, p.vz), 10 * dt);
+      p.x = clamp(p.x + p.vx * dt, -COURT.hw + 0.7, COURT.hw - 0.7);
+      p.z = clamp(p.z + p.vz * dt, -COURT.hh + 0.7, COURT.hh - 0.7);
+      return;
+    }
+
+    p.aiThinkTimer -= dt;
+    if (p.aiThinkTimer <= 0) {
+      p.aiThinkTimer = 0.12 + Math.random() * 0.04;
+
+      const opp = PLAYERS.filter(m => m.team !== p.team).sort((a, b) => isBlue ? (b.x - a.x) : (a.x - b.x));
+      const offLine = opp[1] ? opp[1].x : 0;
+      const defMap = STATE.defRoles[p.team];
+      const atkMap = STATE.atkRoles[p.team];
+      const defRole = defMap ? (defMap.get(p.id) || 'block') : 'block';
+      const atkRole = atkMap ? (atkMap.get(p.id) || 'support') : 'support';
+      p.aiDefRole = defRole;
+      p.aiAtkRole = atkRole;
+
+      if (STATE.kickoffGrace > 0 && BALL.passReceiverId !== p.id && defRole !== 'presser') {
+        p.aiState = 'kickoff_shape';
+        p.aiTargetX = clamp(lerp(p.homeX, p.homeX + atkDir * (teamHasBall ? 5.5 : -2.5), 0.7), -COURT.hw + 6.0, COURT.hw - 6.0);
+        p.aiTargetZ = p.homeZ;
+      } else if (!BALL.owner && BALL.passReceiverId === p.id && BALL.lastTouchTeam === p.team) {
+        p.aiState = 'receive_pass';
+        if (STATE.ballDrop.active) {
+          p.aiTargetX = clamp(STATE.ballDrop.x, -COURT.hw + 1.5, COURT.hw - 1.5);
+          p.aiTargetZ = clamp(STATE.ballDrop.z, -COURT.hh + 1.5, COURT.hh - 1.5);
+        } else {
+          p.aiTargetX = clamp(BALL.x + BALL.vx * 0.18, -COURT.hw + 1.5, COURT.hw - 1.5);
+          p.aiTargetZ = clamp(BALL.z + BALL.vz * 0.18, -COURT.hh + 1.5, COURT.hh - 1.5);
+        }
+      } else if (!BALL.owner && defRole === 'presser') {
+        p.aiState = 'loose_chase';
+        const chaseX = STATE.ballDrop.active ? STATE.ballDrop.x : BALL.x;
+        const chaseZ = STATE.ballDrop.active ? STATE.ballDrop.z : BALL.z;
+        p.aiTargetX = clamp(chaseX, -boundX + 1.0, boundX - 1.0);
+        p.aiTargetZ = clamp(chaseZ, -boundZ + 1.0, boundZ - 1.0);
+      } else if (!teamHasBall) {
+        const carrier = BALL.owner;
+        const bx = carrier ? carrier.x : BALL.x;
+        const bz = carrier ? carrier.z : BALL.z;
+
+        const dfMinX = ownGoalX + atkDir * (COURT.penW * 0.52);
+        const dfMaxX = atkDir * (COURT.hw * 0.08);
+        const rawDfLine = lerp(ownGoalX + atkDir * (COURT.penW * 0.85), bx - atkDir * (COURT.hw * 0.15), 0.56);
+        const dfLineX = isBlue ? clamp(rawDfLine, dfMinX, dfMaxX) : clamp(rawDfLine, -dfMaxX, -dfMinX);
+
+        if (defRole === 'presser' && carrier) {
+          // ★ v16 김민재식 1대1 수비:
+          // 무작정 직선 돌진하지 않고 골문 축을 지키며 바깥쪽(터치라인)으로 유도하는 조키(jockey) 포지션 선정!
+          const dCar = dist2D(p.x, p.z, bx, bz);
+          const toOwnX = ownGoalX - bx, toOwnZ = 0 - bz;
+          const toOwnLen = Math.hypot(toOwnX, toOwnZ) || 1;
+          const goalAxisX = toOwnX / toOwnLen;
+          const goalAxisZ = toOwnZ / toOwnLen;
+          // 중앙 안쪽 각을 막고 바깥쪽 터치라인으로 유도(Channeling)
+          const channelZ = -Math.sign(bz || p.defChannelSide) * 0.72;
+
+          if (dCar <= 6.2) {
+            p.aiState = 'jockey';
+            const standoff = clamp(lerp(1.55, 2.55, clamp((dCar - 1.8) / 4.2, 0, 1)), 1.55, 2.55);
+            p.aiTargetX = clamp(bx + goalAxisX * standoff, -COURT.hw + 2.5, COURT.hw - 2.5);
+            p.aiTargetZ = clamp(bz + goalAxisZ * standoff + channelZ, -COURT.hh + 1.8, COURT.hh - 1.8);
+          } else {
+            p.aiState = 'press';
+            p.aiTargetX = clamp(bx + goalAxisX * 2.2, -COURT.hw + 3.0, COURT.hw - 3.0);
+            p.aiTargetZ = clamp(bz + channelZ, -COURT.hh + 2.0, COURT.hh - 2.0);
+          }
+        } else if (defRole === 'cover_lane') {
+          p.aiState = 'cover_lane';
+          const oppMates = opp.filter(o => o !== carrier && o.role !== 'GK');
+          oppMates.sort((a, b) => dist2D(a.x, a.z, bx, bz) - dist2D(b.x, b.z, bx, bz));
+          const threat = oppMates[0];
+          if (threat) {
+            p.aiTargetX = clamp(lerp(bx, threat.x, 0.48) - atkDir * 3.0, -COURT.hw + 5.5, COURT.hw - 5.5);
+            p.aiTargetZ = clamp(lerp(bz, threat.z, 0.56), -COURT.hh + 2.5, COURT.hh - 2.5);
+          } else {
+            p.aiTargetX = clamp(bx - atkDir * 8.0, -COURT.hw + 6.0, COURT.hw - 6.0);
+            p.aiTargetZ = clamp(bz * 0.60 + p.homeZ * 0.40, -COURT.hh + 2.5, COURT.hh - 2.5);
+          }
+        } else if (defRole === 'outlet') {
+          p.aiState = 'outlet';
+          const holdX = clamp(lerp(atkDir * (COURT.hw * 0.06), bx + atkDir * (COURT.hw * 0.34), 0.35), -COURT.hw * 0.24, COURT.hw * 0.24);
+          p.aiTargetX = isBlue ? Math.max(-COURT.hw * 0.10, holdX) : Math.min(COURT.hw * 0.10, holdX);
+          p.aiTargetZ = clamp(p.homeZ * 0.72 + (bz > 0 ? -COURT.hh * 0.18 : COURT.hh * 0.18), -COURT.hh + 3.5, COURT.hh - 3.5);
+        } else if (p.group === 'DF') {
+          p.aiState = 'cover';
+          const stagger = (p.role === 'LB' || p.role === 'RB' || p.role === 'LD' || p.role === 'RD') ? atkDir * 2.2 : 0;
+          const boxCompactZ = Math.abs(bx - ownGoalX) < COURT.penW * 1.4 ? 0.56 : 0.70;
+          p.aiTargetX = clamp(dfLineX + stagger, -COURT.hw + 4.8, COURT.hw - 4.8);
+          p.aiTargetZ = clamp(p.homeZ * boxCompactZ + bz * (1 - boxCompactZ), -COURT.hh + 2.5, COURT.hh - 2.5);
+        } else if (p.group === 'MF') {
+          p.aiState = 'screen';
+          const mfLineX = dfLineX + atkDir * (COURT.hw * 0.17);
+          p.aiTargetX = clamp(mfLineX, -COURT.hw + 8.5, COURT.hw - 8.5);
+          p.aiTargetZ = clamp(p.homeZ * 0.68 + bz * 0.32, -COURT.hh + 2.5, COURT.hh - 2.5);
+        } else {
+          p.aiState = 'poach';
+          const fwLineX = dfLineX + atkDir * (COURT.hw * 0.34);
+          p.aiTargetX = clamp(fwLineX, -COURT.hw + 12.0, COURT.hw - 12.0);
+          p.aiTargetZ = clamp(p.homeZ * 0.76 + bz * 0.20, -COURT.hh + 3.0, COURT.hh - 3.0);
+        }
+
+        // ★ v16 경합 반경 군집 완화: presser/cover_lane 외 비경합 인원은 볼 반경 7.5m 안으로 몰리지 않게 하프스페이스로 밀어냄
+        if (defRole !== 'presser' && defRole !== 'cover_lane') {
+          const dTgtBall = dist2D(p.aiTargetX, p.aiTargetZ, bx, bz);
+          const minZone = isSoc ? 8.0 : 4.2;
+          if (dTgtBall < minZone) {
+            const awayX = (p.aiTargetX - bx) || (-atkDir);
+            const awayZ = (p.aiTargetZ - bz) || (p.homeZ >= 0 ? 1 : -1);
+            const aLen = Math.hypot(awayX, awayZ) || 1;
+            p.aiTargetX = clamp(bx + (awayX / aLen) * minZone, -COURT.hw + 5.0, COURT.hw - 5.0);
+            p.aiTargetZ = clamp(bz + (awayZ / aLen) * minZone, -COURT.hh + 2.5, COURT.hh - 2.5);
+          }
+        }
+      } else {
+        const carrier = BALL.owner;
+        const carrierX = carrier ? carrier.x : BALL.x;
+        const carrierZ = carrier ? carrier.z : BALL.z;
+        const progress = clamp((carrierX * atkDir + COURT.hw) / (COURT.hw * 2), 0, 1);
+        const carrierInOppHalf = (carrierX * atkDir) > -4.0;
+
+        if (atkRole === 'box_crash_1' || atkRole === 'box_crash_2') {
+          p.aiState = 'box_crash';
+          const isSecond = (atkRole === 'box_crash_2');
+          let runX = carrierInOppHalf
+            ? clamp(Math.max(carrierX * atkDir + 7.5, COURT.hw - COURT.penW * (isSecond ? 0.82 : 0.56)) * atkDir, -COURT.hw + 5.0, COURT.hw - 5.0)
+            : clamp(carrierX + atkDir * (COURT.hw * 0.28), -COURT.hw + 5.5, COURT.hw - 5.5);
+
+          if (isSoccerMatch()) {
+            if (isBlue && offLine > 0 && runX > offLine - 0.8) runX = offLine - 0.95;
+            if (!isBlue && offLine < 0 && runX < offLine + 0.8) runX = offLine + 0.95;
+          }
+          const oppositeSide = carrierZ >= 0 ? -1 : 1;
+          const targetZ = isSecond
+            ? clamp(-oppositeSide * (COURT.goalHalfW * 1.15), -COURT.penH * 0.44, COURT.penH * 0.44)
+            : clamp(oppositeSide * (COURT.goalHalfW * 1.35), -COURT.penH * 0.46, COURT.penH * 0.46);
+          p.aiTargetX = runX;
+          p.aiTargetZ = targetZ;
+        } else if (atkRole === 'halfspace' || (p.aiSupportBoost > 0 && p.group !== 'DF')) {
+          p.aiState = 'overlap_run';
+          let runX = clamp(carrierX + atkDir * (COURT.hw * 0.16), -COURT.hw + 6.5, COURT.hw - 6.5);
+          if (isSoccerMatch()) {
+            if (isBlue && offLine > 0 && runX > offLine - 0.9) runX = offLine - 1.1;
+            if (!isBlue && offLine < 0 && runX < offLine + 0.9) runX = offLine + 1.1;
+          }
+          const flankSide = carrierZ >= 0 ? -1 : 1;
+          p.aiTargetX = runX;
+          p.aiTargetZ = clamp(flankSide * (COURT.hh * 0.44), -COURT.hh + 3.0, COURT.hh - 3.0);
+        } else if (atkRole === 'second_ball') {
+          p.aiState = 'second_ball';
+          const arcX = enemyGoalX - atkDir * (COURT.penW + 5.5);
+          const blendX = lerp(carrierX - atkDir * 4.5, arcX, clamp(progress * 1.15, 0.25, 1));
+          p.aiTargetX = clamp(blendX, -COURT.hw + 8.0, COURT.hw - 8.0);
+          p.aiTargetZ = clamp(-carrierZ * 0.28, -COURT.goalHalfW * 1.6, COURT.goalHalfW * 1.6);
+        } else if (atkRole === 'rest_def') {
+          p.aiState = 'rest_def';
+          const restMax = -atkDir * 4.0;
+          const rawRestX = lerp(p.homeX, carrierX - atkDir * (COURT.hw * 0.42), 0.45);
+          p.aiTargetX = isBlue ? clamp(rawRestX, -COURT.hw + 8.0, restMax) : clamp(rawRestX, restMax, COURT.hw - 8.0);
+          p.aiTargetZ = clamp(p.homeZ * 0.65 + carrierZ * 0.20, -COURT.hh + 3.0, COURT.hh - 3.0);
+        } else if (p.group === 'FW') {
+          p.aiState = 'run';
+          let runX = clamp(carrierX + atkDir * (COURT.hw * 0.28), -COURT.hw + 5.0, COURT.hw - 5.0);
+          if (isSoccerMatch()) {
+            if (isBlue && offLine > 0 && runX > offLine - 0.8) runX = offLine - 0.95;
+            if (!isBlue && offLine < 0 && runX < offLine + 0.8) runX = offLine + 0.95;
+          }
+          p.aiTargetX = runX;
+          p.aiTargetZ = clamp(p.homeZ * 0.80 + Math.sin(performance.now() * 0.001 + p.id) * 4.0, -COURT.hh + 2.5, COURT.hh - 2.5);
+        } else if (p.group === 'MF') {
+          p.aiState = 'support';
+          const mfLineX = clamp(lerp(p.homeX, carrierX + atkDir * (COURT.hw * 0.14), 0.68), -COURT.hw + 6, COURT.hw - 6);
+          p.aiTargetX = mfLineX;
+          p.aiTargetZ = clamp(p.homeZ * 0.72 + (carrierZ > 0 ? -5.0 : 5.0), -COURT.hh + 2.5, COURT.hh - 2.5);
+        } else {
+          p.aiState = 'buildup_line';
+          const maxHighLine = atkDir * (COURT.hw * 0.16);
+          const rawLineX = lerp(p.homeX, carrierX - atkDir * (COURT.hw * 0.30), 0.48 + progress * 0.24);
+          const safeLineX = isBlue ? Math.min(rawLineX, maxHighLine) : Math.max(rawLineX, maxHighLine);
+          const roleStagger = (p.role === 'LB' || p.role === 'RB' || p.role === 'LD' || p.role === 'RD') ? atkDir * 2.6 : 0;
+          p.aiTargetX = clamp(safeLineX + roleStagger, -COURT.hw + 5.5, COURT.hw - 5.5);
+          p.aiTargetZ = clamp(p.homeZ * 0.76 + BALL.z * 0.24, -COURT.hh + 2.5, COURT.hh - 2.5);
+        }
+      }
+    }
+
+    // ★ v16 AI 김민재식 타이밍 탈취:
+    // 조키 중 공격수가 공을 길게 치는 순간(dribbleLead > 0.74 또는 공 간격 > 0.70) 발 빼기 스틸 시도!
+    // 슬라이딩 태클은 박스 밖 돌파 저지 등 드문 상황에만 절제 발동
+    const isJockeyState = (p.aiState === 'jockey' && BALL.owner && BALL.owner.team !== p.team);
+    p.jockeyActive = isJockeyState;
+
+    if (isJockeyState) {
+      const o = BALL.owner;
+      const dBall = dist2D(p.x, p.z, BALL.x, BALL.z);
+      const carrierBallGap = dist2D(o.x, o.z, BALL.x, BALL.z);
+      const heavyTouchWindow = (carrierBallGap > 0.70 || o.dribbleLead > 0.78 || o.knockOnBurst > 0);
+
+      if (dBall < 1.85 && p.pokeCd <= 0 && (heavyTouchWindow ? Math.random() < 0.22 : Math.random() < 0.032)) {
+        doTimingPokeSteal(p);
+      } else if (dBall > 1.7 && dBall < 3.0 && p.tackleCd <= 0 && !isInPenaltyBox(o.x, o.z, p.team) && Math.random() < 0.008) {
+        doSlidingTackle(p);
+        return;
+      }
+    }
+
+    const dx = p.aiTargetX - p.x, dz = p.aiTargetZ - p.z;
+    const d = Math.hypot(dx, dz);
+
+    if (isJockeyState) {
+      // 조키 중에는 접근 속도 상한을 두고 공격수를 정면으로 응시하며 좌우/백스텝
+      p.aiSprinting = false;
+      p.stamina = Math.min(100, p.stamina + 6.5 * dt);
+      const jockeySpd = isSoc ? 6.4 : 6.9;
+      if (d > 0.24) {
+        const s = Math.min(jockeySpd, d * 4.5);
+        p.vx = lerp(p.vx, (dx / d) * s, 9.5 * dt);
+        p.vz = lerp(p.vz, (dz / d) * s, 9.5 * dt);
+      } else {
+        p.vx *= 0.75; p.vz *= 0.75;
+      }
+      p.yaw = lerpAngle(p.yaw, Math.atan2(BALL.x - p.x, BALL.z - p.z), 13 * dt);
+    } else {
+      const urgentState = (
+        STATE.kickoffGrace <= 0 && (
+          p.aiState === 'loose_chase' ||
+          p.aiState === 'receive_pass' ||
+          p.aiState === 'press' ||
+          p.aiState === 'box_crash' ||
+          p.aiState === 'overlap_run' ||
+          (p.aiState === 'cover_lane' && d > 5.0) ||
+          (p.aiState === 'run' && d > 5.5) ||
+          (p.aiState === 'cover' && d > 7.0) ||
+          (p.aiState === 'screen' && d > 8.5)
+        )
+      );
+      const canSprint = p.stamina > (p.aiSprinting ? 5 : 20);
+      p.aiSprinting = urgentState && d > 1.6 && canSprint;
+
+      if (p.aiSprinting) {
+        p.stamina = Math.max(0, p.stamina - STAMINA_DRAIN_60S * 0.88 * dt);
+      } else {
+        p.stamina = Math.min(100, p.stamina + (d > 0.5 ? 6.2 : 14.5) * dt);
+      }
+
+      const desiredSpd = p.aiSprinting
+        ? aiSprintSpd
+        : (p.aiState === 'kickoff_shape' ? aiJogSpd * 0.85 : (d > 3.5 ? aiJogSpd * 1.15 : aiJogSpd));
+
+      if (d > 0.32) {
+        p.vx = lerp(p.vx, (dx / d) * desiredSpd, 6.8 * dt);
+        p.vz = lerp(p.vz, (dz / d) * desiredSpd, 6.8 * dt);
+        p.yaw = lerpAngle(p.yaw, Math.atan2(dx, dz), 9.5 * dt);
+      } else {
+        p.vx *= 0.82; p.vz *= 0.82;
+        p.yaw = lerpAngle(p.yaw, Math.atan2(BALL.x - p.x, BALL.z - p.z), 7 * dt);
+      }
+    }
+
+    p.x = clamp(p.x + p.vx * dt, -boundX, boundX);
+    p.z = clamp(p.z + p.vz * dt, -boundZ, boundZ);
+  }
+
+  // ★ v16 경합 겹침 완화: 같은 팀 AI 간 거리 유지 반경 확대 + 부드러운 분산 복원력
+  function resolvePlayerCollisions() {
+    const bx = getPlayerBoundX();
+    const bz = getPlayerBoundZ();
+    for (let i = 0; i < PLAYERS.length; i++) {
+      for (let j = i + 1; j < PLAYERS.length; j++) {
+        const a = PLAYERS[i], b = PLAYERS[j];
+        const dx = b.x - a.x, dz = b.z - a.z;
+        const d = Math.hypot(dx, dz) || 0.001;
+        const sameTeamAI = (a.team === b.team && a.id !== STATE.userIdx && b.id !== STATE.userIdx);
+        const minD = sameTeamAI ? ((a.r + b.r) * 1.38) : ((a.r + b.r) * 1.06);
+        if (d < minD) {
+          const factor = sameTeamAI ? 0.32 : 0.50;
+          const push = (minD - d) * factor;
+          const nx = dx / d, nz = dz / d;
+          a.x = clamp(a.x - nx * push, -bx, bx);
+          a.z = clamp(a.z - nz * push, -bz, bz);
+          b.x = clamp(b.x + nx * push, -bx, bx);
+          b.z = clamp(b.z + nz * push, -bz, bz);
+        }
+      }
+    }
+  }
+
+  /* ==================== 16. 공 물리(피네스/드라이븐) · ★ v16 득점 1.5초 슬로우 연출 · GK 초장거리 방어 ==================== */
+  function handleGoalScored(scoringTeam) {
+    if (STATE.goalPause > 0 || STATE.goalLocked) return;
+    STATE.goalLocked = true;
+    cancelCharge();
+    STATE.shake = 0.42;
+    STATE.offsideCheck = null; STATE.pk = null; STATE.powerWindup = null; STATE.setpiece = null; STATE.pendingLooseAction = null;
+    STATE.matchPhase = 'goalPause';
+
+    const goalSide = scoringTeam === 'B' ? 1 : -1;
+    // ★ v16 득점 후 1.5초 슬로우모션 & 골문 포커스 카메라 고정
+    STATE.goalSlowmoTimer = 1.50;
+    STATE.goalCamFocus = {
+      x: goalSide * COURT.hw,
+      y: clamp(BALL.y, 0.9, COURT.goalH * 0.85),
+      z: clamp(BALL.z, -COURT.goalHalfW, COURT.goalHalfW),
+      side: goalSide,
+      active: true
+    };
+
+    if (STATE.screen === 'practice') {
+      const isGkPractice = (CFG.pracDrill === 'gk1v1' || CFG.pracDrill === 'gklong' || ((CFG.pracDrill === 'pk' || CFG.pracDrill === 'fk') && CFG.pracRole === 'keeper'));
+      STATE.goalPause = 2.15;
+      if (isGkPractice && scoringTeam === 'R') {
+        recordDrillResult(false);
+        showBanner('💥 실점!', '잠시 후 다음 슈팅', 1.8, '#f87171', true);
+      } else {
+        showBanner('⚽ NICE GOAL!', '잠시 후 재배치', 1.8, '#5eead4', true);
+      }
+      return;
+    }
+
+    if (scoringTeam === 'B') STATE.scoreB++;
+    else STATE.scoreR++;
+    STATE.nextKickoffTeam = (scoringTeam === 'B') ? 'R' : 'B';
+    updateScoreUI();
+    STATE.goalPause = 2.65;
+    showBanner(
+      scoringTeam === 'B' ? '⚽ GOAL!!' : '실점...',
+      scoringTeam === 'B' ? 'BLUE 득점!' : 'RED 득점!',
+      2.3,
+      scoringTeam === 'B' ? '#fde047' : '#f87171', true
+    );
+  }
+
+  function resolveGoalAndBoundaryForSide(side) {
+    const gx = side * COURT.hw;
+    const backX = gx + side * COURT.goalD;
+    const gw = COURT.goalHalfW;
+    const gh = COURT.goalH;
+    const r = BALL.r;
+    const postR = COURT.indoor ? 0.11 : 0.14;
+
+    if (BALL.insideGoal === side) {
+      if (!STATE.goalLocked && STATE.goalPause <= 0) {
+        handleGoalScored(side === 1 ? 'B' : 'R');
+      }
+      if (side === 1) {
+        if (BALL.x < gx + r * 0.50) { BALL.x = gx + r * 0.50; BALL.vx = Math.abs(BALL.vx) * 0.10; }
+      } else {
+        if (BALL.x > gx - r * 0.50) { BALL.x = gx - r * 0.50; BALL.vx = -Math.abs(BALL.vx) * 0.10; }
+      }
+
+      if (side === 1 ? (BALL.x > backX - r) : (BALL.x < backX + r)) {
+        disturbGoalNet(side, backX, BALL.y, BALL.z, BALL.vx * 1.45, BALL.vy * 0.72, BALL.vz * 0.90, 3.2, 0.52);
+        BALL.x = backX - side * r;
+        BALL.vx = -side * Math.min(0.45, Math.abs(BALL.vx) * 0.04);
+        BALL.vz *= 0.32;
+        BALL.vy *= 0.30;
+      }
+      if (Math.abs(BALL.z) > gw - r) {
+        const sgnZ = Math.sign(BALL.z || 1);
+        disturbGoalNet(side, BALL.x, BALL.y, sgnZ * gw, BALL.vx * 0.65, BALL.vy * 0.55, BALL.vz * 1.45, 2.8, 0.46);
+        BALL.z = sgnZ * (gw - r);
+        BALL.vz = -sgnZ * Math.min(0.40, Math.abs(BALL.vz) * 0.06);
+        BALL.vx *= 0.40;
+      }
+      if (BALL.y > gh - r) {
+        disturbGoalNet(side, BALL.x, gh, BALL.z, BALL.vx * 0.65, BALL.vy * 1.35, BALL.vz * 0.65, 2.8, 0.42);
+        BALL.y = gh - r;
+        BALL.vy = -Math.min(0.50, Math.abs(BALL.vy) * 0.10);
+        BALL.vx *= 0.48;
+        BALL.vz *= 0.48;
+      }
+      return false;
+    }
+
+    if (BALL.y <= gh + postR + r) {
+      for (let pSign = -1; pSign <= 1; pSign += 2) {
+        const pz = pSign * gw;
+        const dx = BALL.x - gx, dz = BALL.z - pz;
+        const d = Math.hypot(dx, dz);
+        const minD = r + postR;
+        if (d < minD && d > 0.0001) {
+          const nx = dx / d, nz = dz / d;
+          BALL.x = gx + nx * (minD + 0.01);
+          BALL.z = pz + nz * (minD + 0.01);
+          const vn = BALL.vx * nx + BALL.vz * nz;
+          if (vn < 0) {
+            BALL.vx = (BALL.vx - 1.70 * vn * nx) * 0.80;
+            BALL.vz = (BALL.vz - 1.70 * vn * nz) * 0.80;
+            BALL.spinY *= 0.3;
+            BALL.isKnuckle = false;
+            STATE.shake = Math.max(STATE.shake, 0.24);
+            showBanner('💥 골포스트 강타!', '', 0.85, '#fb923c');
+          }
+        }
+      }
+    }
+
+    if (Math.abs(BALL.z) <= gw + postR) {
+      const dx = BALL.x - gx, dy = BALL.y - gh;
+      const d = Math.hypot(dx, dy);
+      const minD = r + postR;
+      if (d < minD && d > 0.0001) {
+        const nx = dx / d, ny = dy / d;
+        BALL.x = gx + nx * (minD + 0.01);
+        BALL.y = gh + ny * (minD + 0.01);
+        const vn = BALL.vx * nx + BALL.vy * ny;
+        if (vn < 0) {
+          BALL.vx = (BALL.vx - 1.70 * vn * nx) * 0.80;
+          BALL.vy = (BALL.vy - 1.70 * vn * ny) * 0.80;
+          BALL.isKnuckle = false;
+          STATE.shake = Math.max(STATE.shake, 0.24);
+          showBanner('💥 크로스바 강타!', '', 0.85, '#fb923c');
+        }
+      }
+    }
+
+    const crossedFront = side === 1
+      ? (BALL.prevX <= gx + 0.12 && BALL.x > gx)
+      : (BALL.prevX >= gx - 0.12 && BALL.x < gx);
+
+    const insideGoalBox = (side === 1 ? (BALL.x > gx && BALL.x < backX + r * 0.5) : (BALL.x < gx && BALL.x > backX - r * 0.5))
+      && Math.abs(BALL.z) < gw - r * 0.04
+      && BALL.y < gh - r * 0.04;
+
+    const enteredFromFront = (side === 1 ? (BALL.prevX <= gx + r * 0.45) : (BALL.prevX >= gx - r * 0.45))
+      && Math.abs(BALL.prevZ) <= gw + r * 0.16
+      && BALL.prevY <= gh + r * 0.16;
+
+    const inGoalMouthNow = insideGoalBox && enteredFromFront;
+
+    if (crossedFront || inGoalMouthNow) {
+      const denom = (BALL.x - BALL.prevX) || (side * 0.0001);
+      const tCross = clamp((gx - BALL.prevX) / denom, 0, 1);
+      const crossZ = BALL.prevZ + (BALL.z - BALL.prevZ) * tCross;
+      const crossY = BALL.prevY + (BALL.y - BALL.prevY) * tCross;
+
+      if (inGoalMouthNow || (Math.abs(crossZ) <= gw + 0.04 && crossY <= gh + 0.04)) {
+        BALL.insideGoal = side;
+        BALL.passReceiverId = null;
+        BALL.isCornerCross = false;
+        BALL.isKnuckle = false;
+        BALL.isChipBall = false;
+        BALL.isDrivenPass = false;
+        disturbGoalNet(side, backX, clamp(crossY, 0.4, gh - 0.3), clamp(crossZ, -gw + 0.3, gw - 0.3), BALL.vx * 0.65, BALL.vy * 0.35, BALL.vz * 0.45, 3.6, 0.26);
+        if (!STATE.goalLocked && STATE.goalPause <= 0) {
+          handleGoalScored(side === 1 ? 'B' : 'R');
+        }
+        BALL.vx *= 0.64;
+        BALL.vz *= 0.72;
+        return false;
+      }
+    }
+
+    const inGoalDepthExt = side === 1
+      ? (BALL.x > gx + 0.02 && BALL.x < backX + r)
+      : (BALL.x < gx - 0.02 && BALL.x > backX - r);
+
+    if (inGoalDepthExt && Math.abs(BALL.z) < gw + r && BALL.y < gh + r) {
+      if (Math.abs(BALL.prevZ) >= gw - 0.08) {
+        const outSignZ = Math.sign(BALL.prevZ || BALL.z || 1);
+        disturbGoalNet(side, BALL.x, BALL.y, outSignZ * gw, BALL.vx * 0.45, BALL.vy * 0.35, BALL.vz * 1.25, 2.4, 0.38);
+        BALL.z = outSignZ * (gw + r + 0.02);
+        BALL.vz = outSignZ * Math.max(1.2, Math.abs(BALL.vz) * 0.28);
+        BALL.vx *= 0.62;
+      } else if (side === 1 ? (BALL.prevX >= backX - 0.08) : (BALL.prevX <= backX + 0.08)) {
+        disturbGoalNet(side, backX, BALL.y, BALL.z, BALL.vx * 1.15, BALL.vy * 0.35, BALL.vz * 0.40, 2.4, 0.36);
+        BALL.x = backX + side * (r + 0.02);
+        BALL.vx = side * Math.max(1.0, Math.abs(BALL.vx) * 0.26);
+        BALL.vz *= 0.62;
+      } else if (BALL.prevY >= gh - 0.08) {
+        disturbGoalNet(side, BALL.x, gh, BALL.z, BALL.vx * 0.4, BALL.vy * 1.15, BALL.vz * 0.4, 2.4, 0.34);
+        BALL.y = gh + r + 0.02;
+        BALL.vy = Math.abs(BALL.vy) * 0.24;
+        BALL.vx *= 0.72;
+        BALL.vz *= 0.72;
+      } else {
+        const outSignZ = Math.sign(BALL.z || 1);
+        BALL.z = outSignZ * (gw + r + 0.03);
+        BALL.vz = outSignZ * 1.5;
+      }
+      return false;
+    }
+
+    const inGoalOpening = (Math.abs(BALL.z) < gw) && (BALL.y < gh);
+    const pastEndline = side === 1 ? (BALL.x > gx - r) : (BALL.x < gx + r);
+
+    if (pastEndline && !inGoalOpening) {
+      if (COURT.indoor) {
+        BALL.x = gx - side * r;
+        BALL.vx = -side * Math.abs(BALL.vx) * 0.66;
+        BALL.spinY *= 0.35;
+      } else {
+        const outDist = side === 1 ? (BALL.x - gx) : (gx - BALL.x);
+        if (outDist > 2.35) {
+          if (STATE.screen === 'practice') {
+            if (outDist > 4.8) {
+              BALL.x = gx + side * 4.8;
+              BALL.vx = -side * Math.abs(BALL.vx) * 0.40;
+            }
+          } else if (BALL.outCooldown <= 0 && !STATE.goalLocked && STATE.goalPause <= 0 && STATE.matchPhase !== 'goalkick' && STATE.matchPhase !== 'corner') {
+            if (STATE.matchPhase === 'pk') resolvePKSave();
+            if (side === 1) {
+              if (BALL.lastTouchTeam === 'R') startCornerKick('B', 1, BALL.z);
+              else startGoalKick('R');
+            } else {
+              if (BALL.lastTouchTeam === 'B') startCornerKick('R', -1, BALL.z);
+              else startGoalKick('B');
+            }
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  function updateBallPhysics(dt) {
+    if (BALL.insideGoal === undefined) BALL.insideGoal = 0;
+    if (BALL.kickCooldown > 0) BALL.kickCooldown -= dt;
+    if (BALL.outCooldown > 0) BALL.outCooldown -= dt;
+    if (BALL.knockOnGrace > 0) {
+      BALL.knockOnGrace -= dt;
+      if (BALL.knockOnGrace <= 0) BALL.knockOnOwnerId = -1;
+    }
+
+    if (BALL.owner) {
+      const o = BALL.owner;
+      BALL.passReceiverId = null;
+      BALL.isLongPassBall = false;
+      BALL.isDrivenPass = false;
+      BALL.isCornerCross = false;
+      BALL.isKnuckle = false;
+      BALL.isChipBall = false;
+      BALL.shotFlightTime = 0;
+      BALL.insideGoal = 0;
+      BALL.knockOnOwnerId = -1;
+      BALL.knockOnGrace = 0;
+
+      if (STATE.matchPhase === 'throwin' && STATE.setpiece && STATE.setpiece.takerId === o.id) {
+        BALL.x = o.x; BALL.z = o.z; BALL.y = 1.60; syncBallPrev();
+        return;
+      }
+      if (STATE.matchPhase === 'pk' && STATE.pk && STATE.pk.phase === 'ready') {
+        BALL.x = STATE.pk.spotX; BALL.z = 0; BALL.y = BALL.r; syncBallPrev();
+        return;
+      }
+      if (STATE.screen === 'practice' && CFG.pracDrill === 'fk' && STATE.drill.state !== 'shot_in_flight') {
+        const atkDir = (CFG.pracRole === 'kicker') ? 1 : -1;
+        const dist = clamp(STATE.fkSpot.dist, Math.max(8.5, COURT.pkDist + 2.0), Math.min(44, COURT.hw * 0.78));
+        BALL.x = atkDir * (COURT.hw - dist);
+        BALL.z = clamp(STATE.fkSpot.z, -COURT.hh * 0.72, COURT.hh * 0.72);
+        BALL.y = BALL.r; syncBallPrev();
+        return;
+      }
+
+      const fx = fwdX(o.yaw), fz = fwdZ(o.yaw);
+      const rx = rightX(o.yaw), rz = rightZ(o.yaw);
+      const spd = Math.hypot(o.vx, o.vz);
+      const drbStatNorm = (o.id === STATE.userIdx) ? clamp((CFG.stats.dribble || 80) / 100, 0, 1) : 0.75;
+      const inFinesse = (o.finesseBlend > 0.35);
+
+      let leadDist = 0.62;
+      let sideOff = 0;
+      let microHop = 0;
+
+      if (spd > 0.45 && o.role !== 'GK' && STATE.matchPhase !== 'kickoffPass') {
+        if (inFinesse) {
+          // ★ v16 메시식 피네스 드리블: 0.42~0.54m 짧은 간격으로 빠르고 촘촘하게 좌우 톡톡 터치!
+          const touchPeriod = clamp(0.21 * lerp(1.18, 0.80, drbStatNorm), 0.16, 0.27);
+          o.dribbleTimer -= dt;
+          if (o.dribbleTimer <= 0) {
+            o.dribbleTimer = touchPeriod;
+            o.dribbleFoot = -o.dribbleFoot;
+            o.dribbleTouchAnim = 0.14;
+            o.dribbleLead = lerp(0.54, 0.44, drbStatNorm);
+          }
+          const phaseFrac = clamp(o.dribbleTimer / touchPeriod, 0, 1);
+          leadDist = lerp(0.41, o.dribbleLead, Math.pow(phaseFrac, 0.7));
+          sideOff = o.dribbleFoot * 0.21 * Math.sin(phaseFrac * Math.PI) + (o.finesseSide || 1) * 0.06;
+          microHop = Math.sin(phaseFrac * Math.PI) * 0.02;
+        } else {
+          const isFast = spd > (STATE.activeSport === 'soccer' ? 6.8 : 7.5);
+          const touchPeriod = clamp((isFast ? 0.30 : 0.42) * lerp(1.22, 0.84, drbStatNorm), 0.22, 0.52);
+          o.dribbleTimer -= dt;
+          if (o.dribbleTimer <= 0) {
+            o.dribbleTimer = touchPeriod;
+            o.dribbleFoot = -o.dribbleFoot;
+            o.dribbleTouchAnim = 0.16;
+            const pushGap = (isFast ? 1.16 : 0.88) * lerp(1.16, 0.88, drbStatNorm);
+            o.dribbleLead = pushGap;
+          }
+          const phaseFrac = clamp(o.dribbleTimer / touchPeriod, 0, 1);
+          leadDist = lerp(0.56, o.dribbleLead, Math.pow(phaseFrac, 0.75));
+          sideOff = o.dribbleFoot * 0.14 * Math.sin(phaseFrac * Math.PI);
+          microHop = Math.sin(phaseFrac * Math.PI) * (isFast ? 0.09 : 0.04);
+        }
+      } else {
+        o.dribbleLead = lerp(o.dribbleLead, inFinesse ? 0.48 : 0.62, 10 * dt);
+        leadDist = o.dribbleLead;
+      }
+
+      const rawTgtX = o.x + fx * leadDist + rx * sideOff;
+      const rawTgtZ = o.z + fz * leadDist + rz * sideOff;
+
+      const tgtX = COURT.indoor ? clamp(rawTgtX, -COURT.hw + BALL.r + 0.08, COURT.hw - BALL.r - 0.08) : clamp(rawTgtX, -COURT.hw - 5.0, COURT.hw + 5.0);
+      const tgtZ = COURT.indoor ? clamp(rawTgtZ, -COURT.hh + BALL.r + 0.08, COURT.hh - BALL.r - 0.08) : clamp(rawTgtZ, -COURT.hh - 5.0, COURT.hh + 5.0);
+
+      const followK = inFinesse ? 24.0 : (spd > 0.65 ? lerp(11.5, 16.5, drbStatNorm) : 20.0);
+      const prevBx = BALL.x, prevBz = BALL.z;
+      BALL.x = lerp(BALL.x, tgtX, Math.min(1, followK * dt));
+      BALL.z = lerp(BALL.z, tgtZ, Math.min(1, followK * dt));
+      BALL.y = BALL.r + microHop;
+      syncBallPrev();
+      BALL.vx = (BALL.x - prevBx) / Math.max(0.001, dt);
+      BALL.vz = (BALL.z - prevBz) / Math.max(0.001, dt);
+      BALL.vy = 0;
+      BALL.spinY = 0;
+
+      if (!COURT.indoor && STATE.screen === 'play' && STATE.matchPhase === 'playing' && BALL.outCooldown <= 0) {
+        if (Math.abs(BALL.z) > COURT.hh + BALL.r + 0.35) {
+          BALL.owner = null;
+          startThrowIn(o.team === 'B' ? 'R' : 'B', BALL.x, BALL.z);
+          return;
+        }
+        if (Math.abs(BALL.x) > COURT.hw + BALL.r + 0.35) {
+          const side = BALL.x > 0 ? 1 : -1;
+          if (Math.abs(BALL.z) < COURT.goalHalfW) {
+            BALL.owner = null;
+            BALL.insideGoal = side;
+            handleGoalScored(side === 1 ? 'B' : 'R');
+            return;
+          } else {
+            BALL.owner = null;
+            if (side === 1) {
+              if (o.team === 'R') startCornerKick('B', 1, BALL.z);
+              else startGoalKick('R');
+            } else {
+              if (o.team === 'B') startCornerKick('R', -1, BALL.z);
+              else startGoalKick('B');
+            }
+            return;
+          }
+        }
+      }
+
+      if (STATE.matchPhase !== 'playing' && !(STATE.screen === 'practice' && CFG.pracDrill === 'gk1v1')) return;
+
+      for (let i = 0; i < PLAYERS.length; i++) {
+        const p = PLAYERS[i];
+        if (p.team === o.team || p.pickupLock > 0 || p.stunTimer > 0) continue;
+        const d = dist2D(p.x, p.z, BALL.x, BALL.z);
+        const slidingActive = (p.slidePhase === 'slide' && p.tackleTimer > 0);
+        // 피네스 드리블 중인 선수는 발밑 보호력이 올라가 기본 접촉 스틸 반경이 줄어듦!
+        const baseContactR = inFinesse ? 0.68 : 0.84;
+        const stealRange = slidingActive ? 1.56 : (p.role === 'GK' && p.diveTimer > 0 ? 1.60 : baseContactR);
+
+        if (d < stealRange && BALL.kickCooldown <= 0) {
+          // 페널티박스 안 슬라이딩 태클 시 공보다 공격수 몸에 먼저 닿거나 뒤에서 걸면 PK 판정!
+          if (isSoccerMatch() && slidingActive && isInPenaltyBox(o.x, o.z, p.team)) {
+            const dBody = dist2D(p.x, p.z, o.x, o.z);
+            const pDotO = fwdX(p.yaw) * fwdX(o.yaw) + fwdZ(p.yaw) * fwdZ(o.yaw);
+            if (dBody < d + 0.12 || pDotO > -0.15) {
+              startPenaltyKick(o.team);
+              return;
+            }
+          }
+
+          o.pickupLock = 0.72;
+          o.stunTimer = slidingActive ? 0.58 : 0.24;
+          BALL.owner = p; BALL.lastTouchTeam = p.team; BALL.lastTouchId = p.id;
+          BALL.lastPasserId = -1; BALL.passAge = 99;
+          p.aiHoldTimer = 0.45;
+          BALL.kickCooldown = 0.35;
+          STATE.offsideCheck = null;
+          if (o === getUser()) { cancelCharge(); STATE.powerWindup = null; }
+          if (slidingActive) STATE.shake = 0.18;
+          if (STATE.screen === 'practice' && CFG.pracDrill === 'gk1v1' && p.role === 'GK') {
+            STATE.drill.shotFired = true;
+            recordDrillResult(true);
+            showBanner('🧤 1대1 완벽 차단!', '', 1.0, '#4ade80');
+          }
+          return;
+        }
+      }
+      return;
+    }
+
+    const SUBSTEPS = 3;
+    const sdt = dt / SUBSTEPS;
+
+    for (let step = 0; step < SUBSTEPS; step++) {
+      BALL.prevX = BALL.x;
+      BALL.prevY = BALL.y;
+      BALL.prevZ = BALL.z;
+      BALL.shotFlightTime += sdt;
+
+      if (Math.abs(BALL.spinY) > 0.08) {
+        const spdXZ = Math.hypot(BALL.vx, BALL.vz);
+        if (spdXZ > 2.0) {
+          const nx = BALL.vx / spdXZ, nz = BALL.vz / spdXZ;
+          const inAir = BALL.y > BALL.r + 0.05;
+          const curveAcc = BALL.spinY * (inAir ? 1.15 : 0.44);
+          BALL.vx += (-nz) * curveAcc * sdt;
+          BALL.vz += (nx) * curveAcc * sdt;
+        }
+        BALL.spinY *= Math.pow(BALL.y > BALL.r + 0.05 ? 0.74 : 0.32, sdt);
+      }
+
+      if (BALL.isKnuckle && BALL.y > BALL.r + 0.25 && BALL.shotFlightTime > 0.26) {
+        const spdXZ = Math.hypot(BALL.vx, BALL.vz);
+        if (spdXZ > 14.0) {
+          const nx = BALL.vx / spdXZ, nz = BALL.vz / spdXZ;
+          const flutter = Math.sin(BALL.shotFlightTime * 21.0) * 1.10;
+          BALL.vx += (-nz) * flutter * sdt;
+          BALL.vz += (nx) * flutter * sdt;
+          BALL.vy -= 1.8 * sdt;
+        }
+      }
+
+      if (BALL.passReceiverId !== null && BALL.kickCooldown <= 0 && BALL.insideGoal === 0) {
+        const rec = PLAYERS.find(m => m.id === BALL.passReceiverId);
+        if (rec && rec.stunTimer <= 0 && rec.pickupLock <= 0) {
+          const dx = rec.x - BALL.x, dz = rec.z - BALL.z;
+          const d = Math.hypot(dx, dz);
+          const approaching = (dx * BALL.vx + dz * BALL.vz) > -2.0;
+          const isDesc = BALL.vy <= 0.6;
+          if (d > 0.2 && d < 2.8 && BALL.y < (BALL.isLongPassBall ? 3.1 : 1.9) && approaching && (!BALL.isLongPassBall || isDesc)) {
+            const pull = (BALL.isLongPassBall ? 5.2 : (BALL.isDrivenPass ? 4.8 : 4.0)) * sdt;
+            BALL.vx += (dx / d) * pull;
+            BALL.vz += (dz / d) * pull;
+          }
+        }
+      }
+
+      const effGravity = BALL.isLongPassBall ? (GRAVITY * 0.90) : GRAVITY;
+      BALL.vy -= effGravity * sdt;
+      BALL.x += BALL.vx * sdt;
+      BALL.y += BALL.vy * sdt;
+      BALL.z += BALL.vz * sdt;
+
+      for (let i = 0; i < FK_WALL.length; i++) {
+        const w = FK_WALL[i];
+        if (BALL.y <= w.h + BALL.r) {
+          const dx = BALL.x - w.x, dz = BALL.z - w.z;
+          const d = Math.hypot(dx, dz);
+          if (d < w.r + BALL.r && d > 0.001) {
+            const nx = dx / d, nz = dz / d;
+            BALL.x = w.x + nx * (w.r + BALL.r + 0.03);
+            BALL.z = w.z + nz * (w.r + BALL.r + 0.03);
+            const dot = BALL.vx * nx + BALL.vz * nz;
+            if (dot < 0) {
+              BALL.vx = (BALL.vx - 2 * dot * nx) * 0.46;
+              BALL.vz = (BALL.vz - 2 * dot * nz) * 0.46;
+              BALL.vy = Math.max(1.6, BALL.vy * 0.45);
+              BALL.spinY *= 0.2;
+              BALL.isKnuckle = false;
+              STATE.shake = 0.16;
+              showBanner('🧱 수비벽 차단!', '', 0.85, '#fb923c');
+            }
+            break;
+          }
+        }
+      }
+
+      if (BALL.y <= BALL.r) {
+        BALL.y = BALL.r;
+        BALL.isCornerCross = false;
+        BALL.isKnuckle = false;
+        BALL.isChipBall = false;
+        if (BALL.vy < -2.6) {
+          const bounceRest = BALL.isDrivenPass ? 0.12 : (COURT.indoor ? 0.36 : 0.41);
+          BALL.vy = -BALL.vy * bounceRest;
+          BALL.vx *= BALL.isDrivenPass ? 0.97 : 0.92;
+          BALL.vz *= BALL.isDrivenPass ? 0.97 : 0.92;
+        } else if (BALL.vy < -0.9) {
+          BALL.vy = BALL.isDrivenPass ? 0 : (-BALL.vy * 0.20);
+          BALL.vx *= 0.96;
+          BALL.vz *= 0.96;
+        } else {
+          BALL.vy = 0;
+          // ★ v16 드라이븐 땅볼 패스는 잔디 위를 미끄러지듯 직진(저항 0.84)
+          const glideBase = BALL.isDrivenPass
+            ? 0.84
+            : (BALL.knockOnGrace > 0 ? 0.68 : (COURT.indoor ? 0.56 : 0.62));
+          const turfGlide = Math.pow(glideBase, sdt);
+          BALL.vx *= turfGlide;
+          BALL.vz *= turfGlide;
+          if (Math.hypot(BALL.vx, BALL.vz) < 4.0) BALL.isDrivenPass = false;
+          if (Math.hypot(BALL.vx, BALL.vz) < 0.12) {
+            BALL.vx = 0; BALL.vz = 0;
+          }
+        }
+      } else {
+        const dragBase = BALL.isKnuckle
+          ? 0.948
+          : (BALL.isDrivenPass ? 0.955 : (BALL.isLongPassBall ? 0.915 : (STATE.shotPowerTag === 'power' ? 0.91 : 0.87)));
+        const airDrag = Math.pow(dragBase, sdt);
+        BALL.vx *= airDrag;
+        BALL.vz *= airDrag;
+      }
+
+      if (COURT.indoor && BALL.y >= COURT.wallH - BALL.r) {
+        BALL.y = COURT.wallH - BALL.r;
+        BALL.vy = -Math.abs(BALL.vy) * 0.45;
+        BALL.vx *= 0.78; BALL.vz *= 0.78;
+        STATE.shake = 0.14;
+      }
+
+      if (Math.abs(BALL.z) > COURT.hh - BALL.r) {
+        if (COURT.indoor) {
+          BALL.z = Math.sign(BALL.z) * (COURT.hh - BALL.r);
+          BALL.vz = -Math.sign(BALL.z) * Math.abs(BALL.vz) * 0.68;
+          BALL.spinY *= 0.35;
+        } else if (STATE.screen === 'practice') {
+          if (Math.abs(BALL.z) > COURT.hh + 5.0) {
+            BALL.z = Math.sign(BALL.z) * (COURT.hh + 5.0); BALL.vz *= -0.50;
+          }
+        } else if (BALL.outCooldown <= 0 && !STATE.goalLocked && STATE.goalPause <= 0 && STATE.matchPhase === 'playing' && Math.abs(BALL.z) > COURT.hh + BALL.r) {
+          startThrowIn(BALL.lastTouchTeam === 'B' ? 'R' : 'B', BALL.x, BALL.z);
+          return;
+        }
+      }
+
+      if (BALL.x > COURT.hw - 2.0) {
+        if (resolveGoalAndBoundaryForSide(1)) return;
+      } else if (BALL.x < -COURT.hw + 2.0) {
+        if (resolveGoalAndBoundaryForSide(-1)) return;
+      } else if (!STATE.goalLocked) {
+        BALL.insideGoal = 0;
+      }
+    }
+
+    if (STATE.goalPause > 0 || STATE.goalLocked || BALL.insideGoal !== 0) return;
+    if (Math.abs(BALL.x) > COURT.hw - 0.08) return;
+
+    const ballSpd = Math.hypot(BALL.vx, BALL.vz);
+
+    for (let i = 0; i < PLAYERS.length; i++) {
+      const p = PLAYERS[i];
+      if (p.pickupLock > 0 || p.stunTimer > 0) continue;
+      if (BALL.kickCooldown > 0 && p.id === BALL.lastTouchId) continue;
+
+      const d = dist2D(p.x, p.z, BALL.x, BALL.z);
+
+      if (p.role === 'GK') {
+        if (p.gkReboundStun > 0 || p.diveRecover > 0.24) continue;
+        const passedBehindGK = p.team === 'R' ? (BALL.x > p.x + 0.42) : (BALL.x < p.x - 0.42);
+        if (passedBehindGK) continue;
+
+        const isUserGK = (p.id === STATE.userIdx);
+        const diving = p.diveTimer > 0;
+        const punching = p.saveAnim > 0;
+        const catching = p.catchAnim > 0;
+        const kickSaving = p.gkKickSaveAnim > 0;
+        const chipJumping = p.gkChipJumpAnim > 0;
+
+        const isSoc = (STATE.activeSport === 'soccer');
+        const isCenter = Math.abs(BALL.z - p.z) < 0.62;
+        const isCornerBall = Math.abs(BALL.z) > COURT.goalHalfW * 0.64;
+        const isNearShot = BALL.shotOriginDist < (isSoc ? 15.5 : 9.0);
+        const isFarShot = BALL.shotOriginDist >= (isSoc ? 26.0 : 14.0);
+        const isUltraFarShot = BALL.shotOriginDist >= (isSoc ? 36.0 : 18.5);
+
+        let reachXZ = isUserGK
+          ? (diving ? 1.92 : (punching ? 2.02 : (catching ? 1.80 : (kickSaving ? 1.55 : 1.18))))
+          : (diving ? (isUltraFarShot ? 1.96 : 1.66) : (punching ? 1.72 : (catching ? 1.54 : (kickSaving ? 1.48 : (isUltraFarShot ? 1.44 : 1.16)))));
+        let reachY = isUserGK
+          ? (diving ? (2.05 + p.diveHeight) : (chipJumping ? 3.25 : (punching ? 3.12 : (catching ? 2.65 : 2.18))))
+          : (diving ? (1.92 + p.diveHeight) : (chipJumping ? 2.95 : (punching ? 2.78 : (catching ? 2.42 : (isUltraFarShot ? 2.48 : 2.08)))));
+
+        if (!isUserGK && isNearShot && isCornerBall && !isCenter && ballSpd >= 17.5) {
+          reachXZ *= 0.72;
+          reachY *= 0.82;
+        }
+        if (!isUserGK && BALL.isChipBall && !chipJumping && !punching) {
+          reachY *= 0.84;
+        }
+
+        if (d < reachXZ && BALL.y <= reachY) {
+          const isPower = (STATE.shotPowerTag === 'power' || BALL.isKnuckle || ballSpd > 29.5);
+          const isCurve = (STATE.shotPowerTag === 'curve' || Math.abs(BALL.spinY) > 3.5);
+          const isHighShot = BALL.y > COURT.goalH * 0.58;
+          const userShotBonus = (BALL.lastTouchId === STATE.userIdx) ? lerp(-0.04, 0.05, clamp((CFG.stats.shotPower || 80) / 100, 0, 1)) : 0;
+
+          if (!isUserGK && !isCenter && !isUltraFarShot && (isPower || (isCurve && isHighShot))) {
+            const farReduction = isFarShot ? 0.32 : 1.0;
+            const basePierce = (BALL.isKnuckle ? 0.24 : (isPower ? (isHighShot ? 0.20 : 0.14) : 0.12)) * farReduction;
+            const pierceChance = clamp(basePierce + userShotBonus * farReduction, 0.03, 0.30);
+            if (Math.random() < pierceChance) {
+              BALL.vx *= 0.88;
+              BALL.vz += (Math.random() - 0.5) * 1.1;
+              p.gkReboundStun = 0.50;
+              p.pickupLock = 0.42;
+              showBanner(BALL.isKnuckle ? '⚡ 무회전 손끝 관통!' : '💥 손끝 관통!', '', 0.85, '#fde047');
+              continue;
+            }
+          }
+
+          STATE.offsideCheck = null;
+          BALL.passReceiverId = null; BALL.isLongPassBall = false; BALL.isCornerCross = false;
+          BALL.isKnuckle = false; BALL.isChipBall = false; BALL.isDrivenPass = false;
+
+          const shouldCatch = (
+            !kickSaving && !chipJumping && (
+              (isUltraFarShot && ballSpd < 29.0) ||
+              (!punching && !isPower && ballSpd < 21.0) ||
+              (catching && !isPower && ballSpd < 24.5) ||
+              (isCenter && !isPower && ballSpd < 23.5 && BALL.y < 2.25)
+            )
+          );
+
+          if (shouldCatch) {
+            BALL.owner = p;
+            BALL.vx = 0; BALL.vy = 0; BALL.vz = 0; BALL.spinY = 0;
+            BALL.lastTouchTeam = p.team; BALL.lastTouchId = p.id;
+            BALL.lastPasserId = -1; BALL.passAge = 99;
+            p.catchAnim = 0.42; p.aiCd = 0.62;
+            showBanner('🧤 안정적인 캐치!', isUserGK ? '고탄도 킥·드라이븐 패스·스루' : `${p.team === 'B' ? 'BLUE' : 'RED'} GK 캐치`, 0.85, '#38bdf8');
+          } else {
+            const clearDirX = p.team === 'B' ? 1 : -1;
+            const sideDeflect = (BALL.z - p.z) * 1.7 + (Math.random() - 0.5) * 2.6;
+            BALL.x = clamp(p.x + clearDirX * 0.78, -COURT.hw + 0.6, COURT.hw - 0.6);
+            syncBallPrev();
+            BALL.vx = clearDirX * clamp(ballSpd * 0.40, 8.2, 15.0);
+            BALL.vz = clamp(sideDeflect, -8.2, 8.2);
+            BALL.vy = clamp(3.0 + Math.random() * 1.8, 2.4, 5.2);
+            BALL.spinY = 0; BALL.kickCooldown = 0.22;
+            BALL.lastTouchTeam = p.team; BALL.lastTouchId = p.id;
+            BALL.lastPasserId = -1; BALL.passAge = 99;
+            if (!kickSaving && !chipJumping) {
+              const localSide = (p.team === 'B' ? 1 : -1) * Math.sign(BALL.z - p.z || 1);
+              p.saveHand = localSide >= 0 ? 1 : -1;
+              p.saveAnim = 0.40;
+            }
+            p.gkReboundStun = 0.48; p.pickupLock = 0.34; STATE.shake = 0.20;
+            showBanner(kickSaving ? '🦵 발끝 슈퍼 세이브!' : (chipJumping ? '🧤 칩슛 쳐내기!' : '🧤 펀칭 세이브!'), '', 0.85, '#4ade80');
+          }
+          if (STATE.matchPhase === 'pk') resolvePKSave();
+          if (STATE.screen === 'practice' && p === getUser()) recordDrillResult(true);
+          return;
+        }
+        continue;
+      }
+
+      if (BALL.kickCooldown > 0) continue;
+
+      const isKnockOnChaser = (BALL.knockOnGrace > 0 && p.id === BALL.knockOnOwnerId);
+      const isFriendlyPass = (BALL.lastTouchTeam === p.team && p.id !== BALL.lastTouchId);
+      const isDescendingLong = isFriendlyPass && BALL.vy < 0 && (BALL.isLongPassBall || BALL.y > 1.2);
+      const pickupR = isKnockOnChaser
+        ? 1.72
+        : (isDescendingLong
+            ? 1.80
+            : (isFriendlyPass ? (p.id === BALL.passReceiverId ? 1.75 : 1.54) : 1.35));
+      const pickupH = isDescendingLong ? 2.75 : (isFriendlyPass ? 2.05 : 1.85);
+
+      if (d < pickupR && BALL.y < pickupH) {
+        if (STATE.offsideCheck && STATE.offsideCheck.active) {
+          if (p.team === STATE.offsideCheck.team && STATE.offsideCheck.flaggedIds.includes(p.id)) {
+            triggerOffsideFoul(p.team);
+            return;
+          }
+          STATE.offsideCheck = null;
+        }
+
+        if (ballSpd > 24 && !BALL.isDrivenPass && BALL.lastTouchTeam !== p.team) {
+          BALL.vx *= -0.32;
+          BALL.vz = (BALL.vz + (Math.random() - 0.5) * 5) * 0.52;
+          BALL.vy = 2.4; BALL.spinY = 0; BALL.isKnuckle = false;
+          BALL.kickCooldown = 0.22; p.pickupLock = 0.28;
+        } else {
+          const trappedLong = isDescendingLong && BALL.y > 0.9;
+          const wasDriven = BALL.isDrivenPass && isFriendlyPass;
+          const prevTeam = BALL.lastTouchTeam;
+          const style = TEAM_BUILDUP_STYLE[p.team] || TEAM_BUILDUP_STYLE.B;
+          BALL.owner = p; BALL.lastTouchTeam = p.team; BALL.lastTouchId = p.id; p.aiCd = 0.35;
+          p.dribbleTimer = wasDriven ? 0.08 : 0.14;
+          p.dribbleLead = wasDriven ? 0.54 : 0.66;
+          if (prevTeam !== p.team) {
+            BALL.lastPasserId = -1;
+            BALL.passAge = 99;
+            p.aiHoldTimer = 0.42;
+          } else {
+            p.aiHoldTimer = style.holdMin + Math.random() * 0.22;
+          }
+          BALL.passReceiverId = null; BALL.isLongPassBall = false; BALL.isDrivenPass = false; BALL.isCornerCross = false;
+          BALL.knockOnOwnerId = -1; BALL.knockOnGrace = 0;
+          BALL.isKnuckle = false; BALL.isChipBall = false;
+          STATE.shotPowerTag = 'normal';
+          if (p.team === 'B' && p.role !== 'GK' && STATE.screen === 'play' && !isFixedPlayerMode()) {
+            STATE.userIdx = p.id;
+          }
+          if (trappedLong && p.team === 'B') {
+            showBanner('✨ 나이스 트래핑!', `#${p.num} 컨트롤`, 0.70, '#5eead4', false, 'trap');
+          }
+        }
+        return;
+      }
+    }
+  }
+
+  /* ==================== 17. ★ v16 다관절 3D 모션(피네스·드라이븐·조키·발 빼기·3단계 슬라이딩·GK) & 레이저 ==================== */
+  function buildLaserPointsForUser(u) {
+    const useBallOrigin = (BALL.owner === u) || (dist2D(u.x, u.z, BALL.x, BALL.z) < 5.0);
+    const startX = useBallOrigin ? BALL.x : u.x;
+    const startZ = useBallOrigin ? BALL.z : u.z;
+    const yPos = 0.055;
+    const pts = [];
+
+    const isPowerPreview = (STATE.powerWindup && STATE.powerWindup.playerId === u.id)
+      || (CHARGE.active && CHARGE.type === 'shoot' && CHARGE.specialLeft && u.role !== 'GK');
+    const isCurvePreview = CHARGE.active && CHARGE.type === 'shoot' && CHARGE.specialDown && u.role !== 'GK';
+    const isChipPreview = CHARGE.active && CHARGE.type === 'shoot' && CHARGE.specialUp && u.role !== 'GK';
+    const isLongPass = CHARGE.active && CHARGE.type === 'pass' && CHARGE.specialUp;
+    const isDrivenPass = CHARGE.active && CHARGE.type === 'pass' && CHARGE.specialDown;
+    const isShoot = (STATE.powerWindup && STATE.powerWindup.playerId === u.id) || (CHARGE.active && CHARGE.type === 'shoot');
+
+    if (isCurvePreview) {
+      const aim = computeAssistedShootDir(u);
+      const t = clamp((CHARGE.value - 0.08) / 0.84, 0, 1);
+      const curveDir = computeCrossCornerCurveSign(u, aim);
+      const pwrMul = getStatMulFor(u, 'shotPower', 0.66, 1.18);
+      const crvScale = getCurveScaleFor(u);
+      const isSoc = (STATE.activeSport === 'soccer');
+      const distScale = (isSoc ? 1.22 : lerp(0.95, 1.16, (COURT.hw - 14) / 16)) * pwrMul * aim.prof.speedMul;
+      const speed = lerp(18.0, 27.4, t) * distScale;
+      let spinY = curveDir * lerp(14.8, 24.0, t) * crvScale;
+
+      let dirX, dirZ, totalFlight = lerp(0.55, 1.12, t);
+      if (aim.perfectLock && CHARGE.value < 0.92) {
+        const atkDir = u.team === 'B' ? 1 : -1;
+        const solved = solveCurvedAimToGoal(startX, startZ, atkDir * COURT.hw, aim.targetGoalZ, speed, spinY, 0.87);
+        dirX = solved.x; dirZ = solved.z;
+        totalFlight = clamp(solved.tGoal, 0.35, 1.35);
+      } else {
+        const outAngle = -curveDir * (0.30 + t * 0.20) * clamp(crvScale, 0.16, 0.85);
+        const ca = Math.cos(outAngle), sa = Math.sin(outAngle);
+        dirX = aim.x * ca - aim.z * sa;
+        dirZ = aim.x * sa + aim.z * ca;
+      }
+
+      let vx = dirX * speed;
+      let vz = dirZ * speed;
+      let px = startX, pz = startZ;
+      const dtStep = totalFlight / LASER_SEGS;
+
+      pts.push({ x: px, y: yPos, z: pz });
+      for (let i = 1; i <= LASER_SEGS; i++) {
+        const spdXZ = Math.hypot(vx, vz) || 1;
+        const nx = vx / spdXZ, nz = vz / spdXZ;
+        const curveAcc = spinY * 1.15;
+        vx += (-nz) * curveAcc * dtStep;
+        vz += (nx) * curveAcc * dtStep;
+        spinY *= Math.pow(0.74, dtStep);
+        const drag = Math.pow(0.87, dtStep);
+        vx *= drag; vz *= drag;
+        px += vx * dtStep;
+        pz += vz * dtStep;
+        pts.push({ x: px, y: yPos, z: pz });
+      }
+      const col = CHARGE.value >= 0.92 ? 0xef4444 : 0xf472b6;
+      return { pts, halfWidth: 0.14, color: col, opacity: CHARGE.value >= 0.92 ? 0.36 : 0.30 };
+    }
+
+    if (isChipPreview) {
+      const a = computeAssistedShootDir(u);
+      const t = clamp((CHARGE.value - 0.08) / 0.84, 0, 1);
+      const totalLen = lerp(11.0, 26.0, t);
+      const peakH = lerp(2.2, 5.2, t);
+      for (let i = 0; i <= LASER_SEGS; i++) {
+        const frac = i / LASER_SEGS;
+        const arcY = yPos + Math.sin(frac * Math.PI) * peakH;
+        pts.push({ x: startX + a.x * (totalLen * frac), y: arcY, z: startZ + a.z * (totalLen * frac) });
+      }
+      return { pts, halfWidth: 0.13, color: CHARGE.value >= 0.92 ? 0xef4444 : 0x38bdf8, opacity: 0.30 };
+    }
+
+    let dirX = fwdX(u.yaw), dirZ = fwdZ(u.yaw);
+    let totalLen = 14.0;
+    let colorHex = 0x5eead4;
+    let opacity = 0.27;
+    let halfWidth = 0.125;
+    let arcPeakY = 0;
+
+    if (isPowerPreview) {
+      const isKnuckleZone = CHARGE.active && CHARGE.value >= 0.55 && CHARGE.value < 0.92;
+      if (STATE.powerWindup && STATE.powerWindup.playerId === u.id) {
+        dirX = STATE.powerWindup.dirX; dirZ = STATE.powerWindup.dirZ;
+        totalLen = 30.0;
+      } else {
+        const a = computeAssistedShootDir(u);
+        dirX = a.x; dirZ = a.z;
+        totalLen = lerp(15.0, 34.0, CHARGE.value) * getStatMulFor(u, 'shotPower', 0.72, 1.15);
+      }
+      colorHex = (CHARGE.active && CHARGE.value >= 0.92) ? 0xef4444 : (isKnuckleZone ? 0x38bdf8 : 0xf97316);
+      opacity = isKnuckleZone ? 0.36 : 0.32;
+      halfWidth = isKnuckleZone ? 0.16 : 0.145;
+    } else if (isShoot && u.role !== 'GK') {
+      const a = computeAssistedShootDir(u);
+      dirX = a.x; dirZ = a.z;
+      totalLen = lerp(11.0, 28.0, CHARGE.value) * getStatMulFor(u, 'shotPower', 0.72, 1.15);
+      colorHex = CHARGE.value >= 0.92 ? 0xef4444 : (CHARGE.value >= 0.45 ? 0xfacc15 : 0x4ade80);
+      opacity = CHARGE.value >= 0.92 ? 0.35 : 0.28;
+    } else if (isShoot && u.role === 'GK') {
+      const clearX = u.team === 'B' ? 1 : -1;
+      const stick = getStickWorldDir(CFG.viewMode === 'fps' ? STATE.camYaw : u.yaw);
+      dirX = stick.active && Math.sign(stick.x) === clearX ? stick.x : clearX;
+      dirZ = stick.active ? stick.z : 0;
+      const l = Math.hypot(dirX, dirZ) || 1; dirX /= l; dirZ /= l;
+      totalLen = lerp(22.0, 52.0, CHARGE.value);
+      arcPeakY = STATE.activeSport === 'soccer' ? lerp(4.2, 8.8, CHARGE.value) : 2.2;
+      colorHex = 0xfacc15;
+      opacity = 0.28;
+    } else if (CHARGE.type === 'pass') {
+      if (STATE.passTargetId !== null && STATE.screen === 'play') {
+        const mate = PLAYERS.find(m => m.id === STATE.passTargetId);
+        if (mate) {
+          const dx = mate.x - startX, dz = mate.z - startZ;
+          const d = Math.hypot(dx, dz) || 1;
+          dirX = dx / d; dirZ = dz / d;
+          totalLen = clamp(d, 4.0, isLongPass ? 56.0 : (isDrivenPass ? 42.0 : 30.0));
+        }
+      } else {
+        const s = getStickWorldDir(CFG.viewMode === 'fps' ? STATE.camYaw : u.yaw);
+        dirX = s.x; dirZ = s.z;
+        totalLen = isLongPass ? lerp(24.0, 54.0, CHARGE.value) : (isDrivenPass ? lerp(18.0, 38.0, CHARGE.value) : lerp(10.0, 24.0, CHARGE.value));
+      }
+      if (isLongPass) arcPeakY = STATE.activeSport === 'soccer' ? lerp(4.0, 8.2, CHARGE.value) : 2.0;
+      colorHex = isDrivenPass ? 0xf472b6 : (isLongPass ? 0xfde047 : 0x5eead4);
+      opacity = isDrivenPass ? 0.34 : (isLongPass ? 0.30 : 0.26);
+      halfWidth = isDrivenPass ? 0.145 : 0.125;
+    } else {
+      const s = getStickWorldDir(CFG.viewMode === 'fps' ? STATE.camYaw : u.yaw);
+      dirX = s.x; dirZ = s.z;
+      totalLen = lerp(12.0, 30.0, CHARGE.value);
+      colorHex = 0xa78bfa;
+      opacity = 0.27;
+    }
+
+    for (let i = 0; i <= LASER_SEGS; i++) {
+      const frac = i / LASER_SEGS;
+      const y = yPos + (arcPeakY > 0 ? Math.sin(frac * Math.PI) * arcPeakY : 0);
+      pts.push({ x: startX + dirX * (totalLen * frac), y, z: startZ + dirZ * (totalLen * frac) });
+    }
+    return { pts, halfWidth, color: colorHex, opacity };
+  }
+
+  function animateGoalkeeper(p, pt, spd, dt) {
+    pt.head.rotation.set(0, 0, 0);
+
+    if (p.diveTimer > 0 || p.diveRecover > 0) {
+      const dir = p.diveDir || 1;
+      if (p.diveTimer > 0) {
+        const dur = Math.max(0.25, p.diveDur || 0.58);
+        const prog = clamp(1 - p.diveTimer / dur, 0, 1);
+        const takeoff = clamp(prog / 0.20, 0, 1);
+        const landBlend = clamp((prog - 0.78) / 0.22, 0, 1);
+        const arc = Math.sin(prog * Math.PI);
+
+        const baseRoll = p.diveStyle === 'low' ? 1.50 : (p.diveStyle === 'high' ? 1.24 : 1.38);
+        const yBase = p.diveStyle === 'low' ? 0.36 : (p.diveStyle === 'high' ? 0.68 : 0.52);
+
+        pt.bodyPivot.position.y = lerp(0.84, yBase, takeoff) + arc * p.diveHeight - landBlend * 0.14;
+        pt.bodyPivot.rotation.z = dir * baseRoll * Math.sin(takeoff * Math.PI * 0.5);
+        pt.bodyPivot.rotation.x = p.diveStyle === 'high' ? -0.14 * arc : (0.16 * (1 - landBlend) + 0.28 * landBlend);
+        pt.bodyPivot.rotation.y = -dir * 0.18 * arc;
+
+        const ext = 1 - landBlend * 0.35;
+        if (p.diveStyle === 'low') {
+          pt.leftArm.rotation.x = -2.45 * ext;  pt.rightArm.rotation.x = -2.45 * ext;
+          pt.leftArm.rotation.z =  dir * 0.28;  pt.rightArm.rotation.z =  dir * 0.28;
+          pt.leftElbow.rotation.x = -0.12 - landBlend * 0.65;
+          pt.rightElbow.rotation.x = -0.12 - landBlend * 0.65;
+        } else if (p.diveStyle === 'high') {
+          const topIsRight = dir < 0;
+          pt.leftArm.rotation.x  = (topIsRight ? -2.75 : -3.05) * ext;
+          pt.rightArm.rotation.x = (topIsRight ? -3.05 : -2.75) * ext;
+          pt.leftArm.rotation.z  =  0.14;  pt.rightArm.rotation.z = -0.14;
+          pt.leftElbow.rotation.x = -0.06 - landBlend * 0.55;
+          pt.rightElbow.rotation.x = -0.06 - landBlend * 0.55;
+        } else {
+          pt.leftArm.rotation.x = -2.85 * ext;  pt.rightArm.rotation.x = -2.85 * ext;
+          pt.leftArm.rotation.z =  0.16;        pt.rightArm.rotation.z = -0.16;
+          pt.leftElbow.rotation.x = -0.10 - landBlend * 0.55;
+          pt.rightElbow.rotation.x = -0.10 - landBlend * 0.55;
+        }
+
+        pt.leftLeg.rotation.x  = dir > 0 ? 0.35 * arc : -0.22 * arc;
+        pt.rightLeg.rotation.x = dir > 0 ? -0.22 * arc : 0.35 * arc;
+        pt.leftKnee.rotation.x  = dir > 0 ? 0.72 * arc : 0.20 * arc;
+        pt.rightKnee.rotation.x = dir > 0 ? 0.20 * arc : 0.72 * arc;
+        pt.head.rotation.z = -dir * 0.28 * arc;
+      } else {
+        const recDur = Math.max(0.25, p.diveRecoverDur || 0.52);
+        const rec = clamp(p.diveRecover / recDur, 0, 1);
+        const kneelPhase = Math.sin(rec * Math.PI);
+        pt.bodyPivot.position.y = lerp(0.86, 0.38, rec);
+        pt.bodyPivot.rotation.z = dir * 1.28 * Math.pow(rec, 1.2);
+        pt.bodyPivot.rotation.x = 0.36 * kneelPhase + 0.14 * rec;
+        pt.bodyPivot.rotation.y = 0;
+
+        pt.leftArm.rotation.x = lerp(-0.55, -1.55, rec);
+        pt.rightArm.rotation.x = lerp(-0.55, -1.55, rec);
+        pt.leftArm.rotation.z = 0.12 * kneelPhase;
+        pt.rightArm.rotation.z = -0.12 * kneelPhase;
+        pt.leftElbow.rotation.x = -0.85 * kneelPhase;
+        pt.rightElbow.rotation.x = -0.85 * kneelPhase;
+
+        pt.leftLeg.rotation.x = -0.68 * kneelPhase;
+        pt.rightLeg.rotation.x = -0.35 * kneelPhase;
+        pt.leftKnee.rotation.x = 1.15 * kneelPhase;
+        pt.rightKnee.rotation.x = 0.85 * kneelPhase;
+      }
+      return true;
+    }
+
+    if (p.gkChipJumpAnim > 0) {
+      p.gkChipJumpAnim = Math.max(0, p.gkChipJumpAnim - dt);
+      const prog = clamp(1 - p.gkChipJumpAnim / 0.48, 0, 1);
+      const arc = Math.sin(prog * Math.PI);
+      pt.bodyPivot.position.y = 0.90 + arc * 1.02;
+      pt.bodyPivot.rotation.set(-0.26 * arc, 0, 0);
+      pt.leftArm.rotation.x = -2.95 * arc;  pt.rightArm.rotation.x = -2.95 * arc;
+      pt.leftArm.rotation.z =  0.14 * arc;  pt.rightArm.rotation.z = -0.14 * arc;
+      pt.leftElbow.rotation.x = -0.08;      pt.rightElbow.rotation.x = -0.08;
+      pt.leftLeg.rotation.x = -0.25 * arc;  pt.rightLeg.rotation.x = 0.25 * arc;
+      pt.leftKnee.rotation.x = 0.55 * arc;  pt.rightKnee.rotation.x = 0.45 * arc;
+      pt.head.rotation.x = -0.35 * arc;
+      return true;
+    }
+
+    if (p.gkKickSaveAnim > 0) {
+      p.gkKickSaveAnim = Math.max(0, p.gkKickSaveAnim - dt);
+      const prog = clamp(1 - p.gkKickSaveAnim / 0.42, 0, 1);
+      const arc = Math.sin(prog * Math.PI);
+      const kDir = p.gkKickSaveDir || 1;
+      pt.bodyPivot.position.y = 0.90 - arc * 0.28;
+      pt.bodyPivot.rotation.set(0.18 * arc, 0, -kDir * 0.34 * arc);
+      pt.leftArm.rotation.x = -0.55 * arc;  pt.rightArm.rotation.x = -0.55 * arc;
+      pt.leftArm.rotation.z = -0.65 * arc;  pt.rightArm.rotation.z =  0.65 * arc;
+      pt.leftElbow.rotation.x = -0.45 * arc; pt.rightElbow.rotation.x = -0.45 * arc;
+
+      if (kDir > 0) {
+        pt.rightLeg.rotation.x = -0.52 * arc; pt.rightLeg.rotation.z = 0.72 * arc; pt.rightKnee.rotation.x = 0.05;
+        pt.leftLeg.rotation.x = -0.42 * arc;  pt.leftLeg.rotation.z = 0;          pt.leftKnee.rotation.x = 0.95 * arc;
+      } else {
+        pt.leftLeg.rotation.x = -0.52 * arc;  pt.leftLeg.rotation.z = -0.72 * arc; pt.leftKnee.rotation.x = 0.05;
+        pt.rightLeg.rotation.x = -0.42 * arc; pt.rightLeg.rotation.z = 0;          pt.rightKnee.rotation.x = 0.95 * arc;
+      }
+      return true;
+    }
+
+    if (p.saveAnim > 0) {
+      p.saveAnim = Math.max(0, p.saveAnim - dt);
+      const sArc = Math.sin((p.saveAnim / 0.44) * Math.PI);
+      const hand = p.saveHand || 1;
+      pt.bodyPivot.position.y = 0.90 + sArc * 0.76;
+      pt.bodyPivot.rotation.set(0.08 * sArc, -hand * 0.24 * sArc, -hand * 0.16 * sArc);
+      if (hand > 0) {
+        pt.rightArm.rotation.x = -2.85 * sArc; pt.rightArm.rotation.z = -0.18 * sArc; pt.rightElbow.rotation.x = -0.05;
+        pt.leftArm.rotation.x  = -1.25 * sArc; pt.leftArm.rotation.z  = -0.45 * sArc; pt.leftElbow.rotation.x  = -0.85 * sArc;
+      } else {
+        pt.leftArm.rotation.x  = -2.85 * sArc; pt.leftArm.rotation.z  =  0.18 * sArc; pt.leftElbow.rotation.x  = -0.05;
+        pt.rightArm.rotation.x = -1.25 * sArc; pt.rightArm.rotation.z =  0.45 * sArc; pt.rightElbow.rotation.x = -0.85 * sArc;
+      }
+      pt.leftLeg.rotation.x = 0.25 * sArc; pt.rightLeg.rotation.x = -0.25 * sArc;
+      pt.leftLeg.rotation.z = 0;           pt.rightLeg.rotation.z = 0;
+      pt.leftKnee.rotation.x = 0.55 * sArc; pt.rightKnee.rotation.x = 0.35 * sArc;
+      return true;
+    }
+
+    if (p.catchAnim > 0) {
+      p.catchAnim = Math.max(0, p.catchAnim - dt);
+      const cArc = Math.sin((p.catchAnim / 0.46) * Math.PI);
+      pt.bodyPivot.position.y = 0.90 - cArc * 0.18;
+      pt.bodyPivot.rotation.set(0.24 * cArc, 0, 0);
+      pt.leftArm.rotation.x = -1.28 * cArc;  pt.rightArm.rotation.x = -1.28 * cArc;
+      pt.leftArm.rotation.z =  0.34 * cArc;  pt.rightArm.rotation.z = -0.34 * cArc;
+      pt.leftElbow.rotation.x = -1.10 * cArc; pt.rightElbow.rotation.x = -1.10 * cArc;
+      pt.leftLeg.rotation.x = -0.34 * cArc;  pt.rightLeg.rotation.x = -0.34 * cArc;
+      pt.leftLeg.rotation.z = 0;             pt.rightLeg.rotation.z = 0;
+      pt.leftKnee.rotation.x = 0.72 * cArc;  pt.rightKnee.rotation.x = 0.72 * cArc;
+      return true;
+    }
+
+    const distBall = dist2D(p.x, p.z, BALL.x, BALL.z);
+    const threatDist = STATE.activeSport === 'soccer' ? 38.0 : 18.0;
+    const wantReady = (BALL.owner !== p) && (distBall < threatDist || STATE.matchPhase === 'pk');
+    p.gkReadyBlend = lerp(p.gkReadyBlend || 0, wantReady ? 1 : 0, 7 * dt);
+
+    pt.leftLeg.rotation.z = 0; pt.rightLeg.rotation.z = 0;
+    if (p.gkReadyBlend > 0.04) {
+      const rb = p.gkReadyBlend;
+      p.gkSideStepPhase += dt * (spd > 0.35 ? (5.5 + spd * 1.4) : 3.2);
+      const stepBounce = Math.abs(Math.sin(p.gkSideStepPhase)) * (spd > 0.35 ? 0.07 : 0.022) * rb;
+      const sideSwing = Math.sin(p.gkSideStepPhase) * clamp(spd / 6.0, 0.08, 0.75) * rb;
+
+      pt.bodyPivot.position.y = lerp(0.90, 0.77, rb) + stepBounce;
+      pt.bodyPivot.rotation.set(0.24 * rb, 0, -sideSwing * 0.14);
+
+      pt.leftArm.rotation.x  = -0.58 * rb; pt.rightArm.rotation.x = -0.58 * rb;
+      pt.leftArm.rotation.z  = -0.34 * rb; pt.rightArm.rotation.z =  0.34 * rb;
+      pt.leftElbow.rotation.x = -1.12 * rb; pt.rightElbow.rotation.x = -1.12 * rb;
+
+      pt.leftLeg.rotation.x  = -0.34 * rb + sideSwing * 0.38;
+      pt.rightLeg.rotation.x = -0.34 * rb - sideSwing * 0.38;
+      pt.leftLeg.rotation.z  = -0.14 * rb;
+      pt.rightLeg.rotation.z =  0.14 * rb;
+      pt.leftKnee.rotation.x  = 0.70 * rb;
+      pt.rightKnee.rotation.x = 0.70 * rb;
+      return true;
+    }
+
+    return false;
+  }
+
+  function syncMeshesAndAnimations(dt) {
+    const u = getUser();
+
+    PLAYERS.forEach(p => {
+      const pt = p.parts;
+      const spd = Math.hypot(p.vx, p.vz);
+
+      p.mesh.visible = !(CFG.viewMode === 'fps' && p === u && (STATE.screen === 'play' || STATE.screen === 'practice'));
+      p.mesh.position.set(p.x, 0, p.z);
+      p.mesh.rotation.y = p.yaw;
+
+      pt.ring.visible = (p === u && CFG.viewMode === 'back' && (STATE.screen === 'play' || STATE.screen === 'practice'));
+      if (pt.ring.visible) {
+        if (p.windupAnim > 0) {
+          pt.ring.material.color.setHex(0xf97316);
+        } else if (p.knockOnBurst > 0) {
+          pt.ring.material.color.setHex(0x34d399);
+        } else if (p.finesseBlend > 0.4) {
+          pt.ring.material.color.setHex(0x2dd4bf);
+        } else if (p.jockeyActive) {
+          pt.ring.material.color.setHex(0xc084fc);
+        } else if (CHARGE.active) {
+          pt.ring.material.color.setHex(
+            CHARGE.type === 'shoot' && CHARGE.value >= 0.92 ? 0xef4444 :
+            CHARGE.specialLeft ? (CHARGE.value >= 0.55 ? 0x38bdf8 : 0xf97316) :
+            CHARGE.specialDown ? 0xf472b6 :
+            CHARGE.specialUp ? 0x38bdf8 :
+            CHARGE.value >= 0.42 ? 0xfacc15 : 0x4ade80
+          );
+        } else {
+          pt.ring.material.color.setHex(p.role === 'GK' ? 0xf59e0b : (isUserAttackControl() ? 0x4ade80 : 0xfde047));
+        }
+      }
+
+      if (p.role === 'GK' && animateGoalkeeper(p, pt, spd, dt)) {
+        return;
+      }
+
+      // 기본 리셋
+      pt.bodyPivot.rotation.y = 0;
+      pt.head.rotation.set(0, 0, 0);
+      pt.leftLeg.rotation.z = 0;
+      pt.rightLeg.rotation.z = 0;
+      pt.leftElbow.rotation.x = lerp(pt.leftElbow.rotation.x, spd > 0.5 ? -0.45 : -0.10, 10 * dt);
+      pt.rightElbow.rotation.x = lerp(pt.rightElbow.rotation.x, spd > 0.5 ? -0.45 : -0.10, 10 * dt);
+
+      // 1) ★ v16 3단계 자연스러운 슬라이딩 태클 애니메이션 (Approach -> Slide -> Recover 기상)
+      if (p.slidePhase !== 'none') {
+        const sSide = p.slideSide || 1;
+        if (p.slidePhase === 'approach') {
+          const ap = clamp((1 - p.slideTimer / Math.max(0.2, p.slideDur)) / 0.22, 0, 1);
+          pt.bodyPivot.position.y = lerp(0.90, 0.54, ap);
+          pt.bodyPivot.rotation.set(-0.35 * ap, sSide * 0.25 * ap, -sSide * 0.35 * ap);
+          pt.rightLeg.rotation.x = -0.65 * ap; pt.rightKnee.rotation.x = 0.20;
+          pt.leftLeg.rotation.x  =  0.30 * ap; pt.leftKnee.rotation.x  = 0.90 * ap;
+          pt.leftArm.rotation.x  =  0.45 * ap; pt.rightArm.rotation.x = -0.55 * ap;
+          pt.leftArm.rotation.z  = -0.45 * ap; pt.rightArm.rotation.z =  0.45 * ap;
+        } else if (p.slidePhase === 'slide') {
+          const sp = clamp(((1 - p.slideTimer / Math.max(0.2, p.slideDur)) - 0.22) / 0.78, 0, 1);
+          const sweep = Math.sin(clamp(sp * 1.4, 0, 1) * Math.PI * 0.5);
+          pt.bodyPivot.position.y = 0.30;
+          pt.bodyPivot.rotation.set(-1.18, sSide * 0.28, -sSide * 0.62);
+          // 뻗는 다리: 지면 스치듯 곧게 뻗어 공 라인 긁기 / 접는 다리: 무릎 접고 따라옴
+          pt.rightLeg.rotation.x = -1.25 * sweep; pt.rightKnee.rotation.x = 0.06;
+          pt.leftLeg.rotation.x  = -0.18;         pt.leftKnee.rotation.x  = 1.25;
+          pt.leftArm.rotation.x  =  0.75;         pt.rightArm.rotation.x = -0.85;
+          pt.leftArm.rotation.z  = -0.65;         pt.rightArm.rotation.z =  0.45;
+          pt.leftElbow.rotation.x = -0.45;        pt.rightElbow.rotation.x = -0.65;
+        } else {
+          // Recover: 한 손으로 잔디 짚고 무릎 세워 일어나는 기상 모션
+          const rec = clamp(p.slideRecover / Math.max(0.2, p.slideRecoverDur || 0.42), 0, 1);
+          const pushUp = Math.sin(rec * Math.PI);
+          pt.bodyPivot.position.y = lerp(0.88, 0.34, rec);
+          pt.bodyPivot.rotation.set(0.35 * pushUp - 0.45 * rec, 0, -sSide * 0.52 * rec);
+          pt.leftArm.rotation.x  = lerp(0, -1.35, pushUp); pt.leftElbow.rotation.x  = -0.55 * pushUp;
+          pt.rightArm.rotation.x = lerp(0, -0.75, pushUp); pt.rightElbow.rotation.x = -0.85 * pushUp;
+          pt.leftArm.rotation.z  = -0.20 * pushUp;         pt.rightArm.rotation.z = 0.20 * pushUp;
+          pt.leftLeg.rotation.x  = -0.65 * pushUp;         pt.leftKnee.rotation.x  = 1.15 * pushUp;
+          pt.rightLeg.rotation.x = -0.28 * pushUp;         pt.rightKnee.rotation.x = 0.78 * pushUp;
+        }
+        return;
+      }
+
+      // 2) 공중 헤딩 점프
+      if (p.jumpAnim > 0) {
+        p.jumpAnim = Math.max(0, p.jumpAnim - dt);
+        const dur = Math.max(0.15, p.jumpDur || 0.44);
+        const prog = clamp(1 - p.jumpAnim / dur, 0, 1);
+        const arc = Math.sin(prog * Math.PI);
+        const snap = Math.sin(clamp((prog - 0.18) / 0.55, 0, 1) * Math.PI);
+        pt.bodyPivot.position.y = 0.90 + arc * (p.jumpH || 0.85);
+        pt.bodyPivot.rotation.x = snap * 0.44 - (1 - snap) * 0.14 * arc;
+        pt.bodyPivot.rotation.z = 0;
+        pt.leftArm.rotation.x = -0.35 * arc; pt.rightArm.rotation.x = -0.35 * arc;
+        pt.leftArm.rotation.z = -0.58 * arc; pt.rightArm.rotation.z =  0.58 * arc;
+        pt.leftLeg.rotation.x =  0.38 * arc; pt.rightLeg.rotation.x = -0.25 * arc;
+        pt.leftKnee.rotation.x = 0.45 * arc; pt.rightKnee.rotation.x = 0.35 * arc;
+        return;
+      }
+
+      // 3) 파워슛 준비 윈드업
+      if (p.windupAnim > 0) {
+        if (!STATE.powerWindup || STATE.powerWindup.playerId !== p.id) p.windupAnim = Math.max(0, p.windupAnim - dt);
+        const prog = clamp(1 - p.windupAnim / 0.40, 0, 1);
+        pt.bodyPivot.position.y = 0.86 - prog * 0.06;
+        pt.bodyPivot.rotation.x = -0.22 * prog;
+        pt.bodyPivot.rotation.z = -0.18 * prog;
+        pt.rightLeg.rotation.x = 1.25 * prog;
+        pt.leftLeg.rotation.x = -0.25 * prog;
+        pt.rightKnee.rotation.x = 0.72 * prog;
+        pt.leftKnee.rotation.x = 0.25 * prog;
+        pt.leftArm.rotation.x = -0.95 * prog;
+        pt.rightArm.rotation.x = 0.75 * prog;
+        return;
+      }
+
+      // 4) ★ v16 드라이븐 땅볼 패스 전용 스냅 킥 모션 (지지발 무릎 낮춤 + 상체 기울기 + 인사이드/발등 휩!)
+      if (p.drivenKickAnim > 0) {
+        const prog = clamp(1 - p.drivenKickAnim / 0.28, 0, 1);
+        const whip = Math.sin(prog * Math.PI);
+        pt.bodyPivot.position.y = 0.90 - 0.14 * whip;
+        pt.bodyPivot.rotation.set(0.20 * whip, -0.34 * whip, -0.26 * whip);
+        pt.leftLeg.rotation.x  = -0.38 * whip; pt.leftKnee.rotation.x  = 0.78 * whip;
+        pt.rightLeg.rotation.x = lerp(0.95, -1.35, prog); pt.rightKnee.rotation.x = lerp(0.65, 0.08, prog);
+        pt.leftArm.rotation.x  = -0.68 * whip; pt.leftArm.rotation.z  = -0.58 * whip;
+        pt.rightArm.rotation.x =  0.52 * whip; pt.rightArm.rotation.z =  0.32 * whip;
+        return;
+      }
+
+      // 5) ★ v16 김민재식 타이밍 발 빼기 스틸 (Standing Poke) 모션
+      if (p.pokeAnim > 0) {
+        const prog = clamp(1 - p.pokeAnim / 0.28, 0, 1);
+        const lunge = Math.sin(prog * Math.PI);
+        const foot = p.pokeFoot || 1;
+        pt.bodyPivot.position.y = 0.90 - 0.18 * lunge;
+        pt.bodyPivot.rotation.set(0.30 * lunge, -foot * 0.28 * lunge, -foot * 0.14 * lunge);
+        if (foot > 0) {
+          pt.rightLeg.rotation.x = -1.12 * lunge; pt.rightKnee.rotation.x = 0.08;
+          pt.leftLeg.rotation.x  =  0.35 * lunge; pt.leftKnee.rotation.x  = 0.85 * lunge;
+        } else {
+          pt.leftLeg.rotation.x  = -1.12 * lunge; pt.leftKnee.rotation.x  = 0.08;
+          pt.rightLeg.rotation.x =  0.35 * lunge; pt.rightKnee.rotation.x = 0.85 * lunge;
+        }
+        pt.leftArm.rotation.x = -0.35 * lunge; pt.rightArm.rotation.x = -0.35 * lunge;
+        pt.leftArm.rotation.z = -0.58 * lunge; pt.rightArm.rotation.z =  0.58 * lunge;
+        return;
+      }
+
+      // 6) ★ v16 수비 조키(Jockey) 자세 유지 & 사이드스텝 애니메이션
+      p.jockeyBlend = lerp(p.jockeyBlend || 0, p.jockeyActive ? 1 : 0, 10 * dt);
+      if (p.jockeyBlend > 0.08) {
+        const jb = p.jockeyBlend;
+        p.jockeyPhase += dt * (4.8 + spd * 1.45);
+        const shuf = Math.sin(p.jockeyPhase) * clamp(spd / 5.5, 0.12, 0.85) * jb;
+        const bounce = Math.abs(Math.cos(p.jockeyPhase)) * 0.055 * jb;
+        pt.bodyPivot.position.y = lerp(0.90, 0.76, jb) + bounce;
+        pt.bodyPivot.rotation.set(0.28 * jb, -shuf * 0.22, -shuf * 0.14);
+        pt.leftLeg.rotation.x  = -0.32 * jb + shuf * 0.44;
+        pt.rightLeg.rotation.x = -0.32 * jb - shuf * 0.44;
+        pt.leftLeg.rotation.z  = -0.16 * jb;
+        pt.rightLeg.rotation.z =  0.16 * jb;
+        pt.leftKnee.rotation.x  = 0.68 * jb;
+        pt.rightKnee.rotation.x = 0.68 * jb;
+        // 균형 잡는 넓은 수비 팔 자세
+        pt.leftArm.rotation.x  = -0.38 * jb; pt.rightArm.rotation.x = -0.38 * jb;
+        pt.leftArm.rotation.z  = -0.52 * jb; pt.rightArm.rotation.z =  0.52 * jb;
+        pt.leftElbow.rotation.x = -0.78 * jb; pt.rightElbow.rotation.x = -0.78 * jb;
+        return;
+      }
+
+      // 7) ★ v16 메시식 피네스 드리블 모션 (낮은 무게중심 + 상체 페이크 + 빠른 촘촘 발재간)
+      if (p.finesseBlend > 0.15 && BALL.owner === p) {
+        const fb = p.finesseBlend;
+        p.finessePhase += dt * (7.5 + spd * 1.9);
+        const sw = Math.sin(p.finessePhase);
+        const feint = Math.sin(p.finessePhase * 0.5) * 0.24 * fb;
+        pt.bodyPivot.position.y = lerp(0.90, 0.79, fb) + Math.abs(Math.cos(p.finessePhase)) * 0.035;
+        pt.bodyPivot.rotation.set(0.26 * fb, feint * (p.finesseSide || 1), -feint * 0.55 * (p.finesseSide || 1));
+        pt.leftLeg.rotation.x  = sw * 0.46 * fb - 0.18 * fb;
+        pt.rightLeg.rotation.x = -sw * 0.46 * fb - 0.18 * fb;
+        pt.leftKnee.rotation.x  = 0.58 * fb + Math.max(0, -sw) * 0.35;
+        pt.rightKnee.rotation.x = 0.58 * fb + Math.max(0, sw) * 0.35;
+        pt.leftArm.rotation.x  = -0.32 * fb - sw * 0.32;
+        pt.rightArm.rotation.x = -0.32 * fb + sw * 0.32;
+        pt.leftArm.rotation.z  = -0.44 * fb;
+        pt.rightArm.rotation.z =  0.44 * fb;
+        pt.leftElbow.rotation.x = -0.72 * fb;
+        pt.rightElbow.rotation.x = -0.72 * fb;
+
+        if (p.dribbleTouchAnim > 0) {
+          const tap = Math.sin((p.dribbleTouchAnim / 0.14) * Math.PI);
+          if (p.dribbleFoot > 0) {
+            pt.rightLeg.rotation.x = -0.68 * tap;
+            pt.rightLeg.rotation.z = 0.24 * tap;
+          } else {
+            pt.leftLeg.rotation.x = -0.68 * tap;
+            pt.leftLeg.rotation.z = -0.24 * tap;
+          }
+        }
+        return;
+      }
+
+      // 8) 일반 걷기 / 질주 / 일반 킥
+      pt.bodyPivot.rotation.z = 0;
+      if (spd > 0.35) {
+        p.walkPhase += dt * (3.6 + spd * 1.35);
+        const swing = Math.sin(p.walkPhase);
+        const amp = clamp(spd / 7.5, 0.28, 1.34);
+        const lean = p.knockOnBurst > 0 ? 0.28 * amp : (p.aiSprinting ? 0.24 * amp : 0.18 * amp);
+        pt.bodyPivot.position.y = 0.90 + Math.abs(Math.cos(p.walkPhase)) * (0.04 + amp * 0.06);
+        pt.bodyPivot.rotation.x = lean;
+        pt.leftLeg.rotation.x = swing * 0.76 * amp;  pt.rightLeg.rotation.x = -swing * 0.76 * amp;
+        pt.leftKnee.rotation.x = Math.max(0, -swing) * 0.65 * amp;
+        pt.rightKnee.rotation.x = Math.max(0, swing) * 0.65 * amp;
+        pt.leftArm.rotation.x = -swing * 0.70 * amp; pt.rightArm.rotation.x = swing * 0.70 * amp;
+      } else {
+        pt.bodyPivot.position.y = lerp(pt.bodyPivot.position.y, 0.90, 12 * dt);
+        pt.bodyPivot.rotation.x = lerp(pt.bodyPivot.rotation.x, 0, 12 * dt);
+        pt.leftLeg.rotation.x = lerp(pt.leftLeg.rotation.x, 0, 12 * dt);
+        pt.rightLeg.rotation.x = lerp(pt.rightLeg.rotation.x, 0, 12 * dt);
+        pt.leftKnee.rotation.x = lerp(pt.leftKnee.rotation.x, 0.05, 12 * dt);
+        pt.rightKnee.rotation.x = lerp(pt.rightKnee.rotation.x, 0.05, 12 * dt);
+        pt.leftArm.rotation.x = lerp(pt.leftArm.rotation.x, 0, 12 * dt);
+        pt.rightArm.rotation.x = lerp(pt.rightArm.rotation.x, 0, 12 * dt);
+      }
+      pt.leftArm.rotation.z = 0; pt.rightArm.rotation.z = 0;
+
+      if (p.dribbleTouchAnim > 0 && p.kickAnim <= 0) {
+        const tap = Math.sin((p.dribbleTouchAnim / 0.16) * Math.PI);
+        if (p.dribbleFoot > 0) pt.rightLeg.rotation.x = lerp(pt.rightLeg.rotation.x, -0.78 * tap, 0.75);
+        else pt.leftLeg.rotation.x = lerp(pt.leftLeg.rotation.x, -0.78 * tap, 0.75);
+      }
+
+      if (p.kickAnim > 0) {
+        p.kickAnim -= dt;
+        const k = Math.sin((p.kickAnim / 0.28) * Math.PI);
+        pt.rightLeg.rotation.x = -1.25 * k;
+        pt.rightKnee.rotation.x = 0.15 * k;
+        pt.leftArm.rotation.x = -0.55 * k;
+      }
+    });
+
+    ballMesh.position.set(BALL.x, BALL.y, BALL.z);
+    const invR = 1 / Math.max(0.16, BALL.r);
+    const rotMul = (BALL.isKnuckle && BALL.y > BALL.r + 0.08) ? 0.05 : 0.85;
+    ballMesh.rotation.z -= BALL.vx * dt * invR * rotMul;
+    ballMesh.rotation.x += BALL.vz * dt * invR * rotMul;
+    ballMesh.rotation.y += BALL.isKnuckle ? 0 : (BALL.spinY * dt * 1.45);
+
+    const ballAlt = Math.max(0, BALL.y - BALL.r);
+    ballShadow.position.set(BALL.x, 0.025, BALL.z);
+    const sScale = clamp(1 - ballAlt * 0.042, 0.28, 1.0) * (BALL.r / 0.27);
+    ballShadow.scale.set(sScale, sScale, 1);
+
+    if (!BALL.owner && ballAlt > 0.32 && BALL.insideGoal === 0) {
+      ballHeightRing.visible = true;
+      ballHeightRing.position.set(BALL.x, 0.032, BALL.z);
+      const hrScale = clamp(0.65 + ballAlt * 0.14, 0.65, 2.2);
+      ballHeightRing.scale.set(hrScale, hrScale, 1);
+      ballHeightRing.material.opacity = clamp(0.42 - ballAlt * 0.02, 0.16, 0.42);
+    } else {
+      ballHeightRing.visible = false;
+    }
+
+    if (STATE.ballDrop.active && (STATE.screen === 'play' || STATE.screen === 'practice')) {
+      ballDropMarker.visible = true;
+      ballDropMarker.position.set(STATE.ballDrop.x, 0.038, STATE.ballDrop.z);
+      const tNorm = clamp(STATE.ballDrop.t / 1.6, 0, 1);
+      const pulse = 0.72 + tNorm * 0.65 + Math.sin(performance.now() * 0.014) * 0.08;
+      dropOuterRing.scale.set(pulse, pulse, 1);
+      dropOuterRing.material.color.setHex(BALL.isCornerCross || BALL.isLongPassBall ? 0xfde047 : 0x38bdf8);
+    } else {
+      ballDropMarker.visible = false;
+    }
+
+    const isChargingOrWindup = CHARGE.active || (STATE.powerWindup && u && STATE.powerWindup.playerId === u.id);
+    const canShowLaser = !!(
+      u && isChargingOrWindup && (BALL.owner === u || (!BALL.owner && CHARGE.isLooseCharge))
+      && STATE.goalPause <= 0
+      && (STATE.screen === 'play' || STATE.screen === 'practice')
+    );
+
+    if (canShowLaser) {
+      const cfg = buildLaserPointsForUser(u);
+      updateAimLaserRibbon(cfg.pts, cfg.halfWidth, cfg.color, cfg.opacity);
+    } else {
+      aimLaserMesh.visible = false;
+    }
+
+    const tgtMate = STATE.passTargetId !== null ? PLAYERS.find(p => p.id === STATE.passTargetId) : null;
+    passTargetRing.visible = !!(tgtMate && STATE.screen === 'play' && (BALL.owner === u || (!BALL.owner && isUserAttackControl())));
+    if (passTargetRing.visible) {
+      passTargetRing.position.set(tgtMate.x, 0.045, tgtMate.z);
+      const pulse = 1 + Math.sin(performance.now() * 0.01) * 0.1;
+      passTargetRing.scale.set(pulse, pulse, 1);
+    }
+  }
+
+  /* ==================== 18. 카메라(★ v16 득점 후 1.5초 시네마틱 고정 연출) · HUD · 미니맵 ==================== */
+  const camTargetPos = new THREE.Vector3();
+  const camLookAt = new THREE.Vector3();
+  let menuOrbitAngle = 0;
+
+  function updateCamera(dt) {
+    if (STATE.screen === 'home' || STATE.screen === 'modeSelect' || STATE.screen === 'practiceSelect') {
+      menuOrbitAngle += dt * 0.2;
+      camera.position.set(
+        Math.cos(menuOrbitAngle) * (COURT.hw * 0.82),
+        Math.min(28, COURT.wallH * 0.56),
+        Math.sin(menuOrbitAngle) * (COURT.hh * 1.02)
+      );
+      camera.lookAt(0, 1.2, 0);
+      return;
+    }
+
+    const shakeX = STATE.shake > 0 ? (Math.random() - 0.5) * STATE.shake : 0;
+    const shakeY = STATE.shake > 0 ? (Math.random() - 0.5) * STATE.shake : 0;
+    if (STATE.shake > 0) STATE.shake = Math.max(0, STATE.shake - dt * 1.4);
+
+    // ★ v16 득점 직후 1.5초 슬로우 연출 중 골망 & 쓰러진 키퍼를 비추는 시네마틱 앵글 고정
+    if (STATE.goalPause > 0 && STATE.goalCamFocus.active) {
+      const gf = STATE.goalCamFocus;
+      const side = gf.side;
+      const camX = gf.x - side * (STATE.activeSport === 'soccer' ? 14.5 : 8.5);
+      const camZ = clamp(gf.z * 0.55 + (gf.z >= 0 ? -4.8 : 4.8), -COURT.hh + 2.0, COURT.hh - 2.0);
+      const camY = STATE.activeSport === 'soccer' ? 4.4 : 3.2;
+      camera.position.lerp(camTargetPos.set(camX + shakeX, camY + shakeY, camZ), Math.min(1, 3.8 * dt));
+      camLookAt.set(gf.x + side * 0.9, clamp(gf.y, 0.8, COURT.goalH * 0.8), gf.z * 0.7);
+      camera.lookAt(camLookAt);
+      return;
+    }
+
+    const u = getUser();
+    if (!u) return;
+    const fx = fwdX(STATE.camYaw), fz = fwdZ(STATE.camYaw);
+    const rx = rightX(STATE.camYaw), rz = rightZ(STATE.camYaw);
+    const camCfg = CFG.cam;
+
+    if (STATE.matchPhase === 'pk' && STATE.pk) {
+      const pk = STATE.pk;
+      if (u.id === pk.kickerId) {
+        const backX = pk.spotX - pk.atkDir * (CFG.viewMode === 'fps' ? 1.2 : 6.2 * camCfg.backDistScale);
+        const h = CFG.viewMode === 'fps' ? camCfg.fpsHeight : clamp(2.9 + camCfg.backHeightOffset * 0.4, 1.6, 5.5);
+        camera.position.lerp(camTargetPos.set(backX + shakeX, h, shakeY * 0.2), Math.min(1, 8 * dt));
+        camera.lookAt(pk.atkDir * COURT.hw, 1.35, 0);
+        return;
+      } else if (u.id === pk.gkId) {
+        const behindGoalX = pk.atkDir * (COURT.hw + (CFG.viewMode === 'fps' ? -0.55 : 2.8));
+        camera.position.lerp(camTargetPos.set(behindGoalX + shakeX, CFG.viewMode === 'fps' ? camCfg.fpsHeight : 2.85, u.z * 0.65), Math.min(1, 9 * dt));
+        camera.lookAt(pk.spotX, 1.1, 0);
+        return;
+      }
+    }
+
+    if (CFG.viewMode === 'fps') {
+      const spd = Math.hypot(u.vx, u.vz);
+      const bob = spd > 0.5 ? Math.sin(u.walkPhase * 2) * (spd > 6 ? 0.065 : 0.032) : 0;
+      const jumpLift = u.jumpAnim > 0 ? Math.sin((1 - u.jumpAnim / Math.max(0.15, u.jumpDur || 0.44)) * Math.PI) * (u.jumpH || 0.85) * 0.72 : 0;
+      const fwdOff = clamp(camCfg.fpsFwdOffset, 0.06, 0.46);
+      const eyeH = clamp(camCfg.fpsHeight - (u.finesseBlend || 0) * 0.12 - (u.jockeyBlend || 0) * 0.12, 1.34, 1.86);
+      const totalPitch = clamp(STATE.camPitch + camCfg.fpsPitchOffset, -0.34, 0.54);
+
+      camera.position.set(u.x + fx * fwdOff + shakeX * 0.35, eyeH + bob + jumpLift + shakeY * 0.35, u.z + fz * fwdOff);
+      camLookAt.set(
+        camera.position.x + fx * 12,
+        camera.position.y - Math.sin(totalPitch) * 6.5,
+        camera.position.z + fz * 12
+      );
+      camera.lookAt(camLookAt);
+    } else {
+      const squadBonus = CFG.teamSize === '11v11' ? 1.4 : (CFG.teamSize === '6v6' ? 0.8 : 0);
+      const dist = Math.max(3.2, (COURT.camDist + squadBonus) * clamp(camCfg.backDistScale, 0.55, 1.45));
+      const height = clamp(
+        COURT.camH + squadBonus * 0.45 + camCfg.backHeightOffset + STATE.camPitch * 2.8,
+        1.75,
+        COURT.wallH - 1.4
+      );
+      const sideOff = clamp(camCfg.backSideOffset, -2.0, 2.0);
+
+      const limX = COURT.indoor ? COURT.hw - 1.0 : COURT.hw + 14.5;
+      const limZ = COURT.indoor ? COURT.hh - 1.0 : COURT.hh + 14.5;
+      const desiredX = clamp(u.x - fx * dist + rx * sideOff, -limX, limX);
+      const desiredZ = clamp(u.z - fz * dist + rz * sideOff, -limZ, limZ);
+      camTargetPos.set(desiredX + shakeX, height + shakeY, desiredZ);
+      camera.position.lerp(camTargetPos, Math.min(1, 8.5 * dt));
+
+      const lookAhead = STATE.activeSport === 'soccer' ? (u.knockOnBurst > 0 ? 13.4 : 11.4) : 7.0;
+      const lookLimX = COURT.indoor ? COURT.hw - 1.2 : COURT.hw + 5.0;
+      const lookLimZ = COURT.indoor ? COURT.hh - 1.2 : COURT.hh + 5.0;
+      const lookX = clamp(u.x + fx * lookAhead + rx * (sideOff * 0.35), -lookLimX, lookLimX);
+      const lookZ = clamp(u.z + fz * lookAhead + rz * (sideOff * 0.35), -lookLimZ, lookLimZ);
+      camLookAt.set(lookX, 1.15 - STATE.camPitch * 1.4, lookZ);
+      camera.lookAt(camLookAt);
+    }
+  }
+
+  function updateHUD() {
+    const u = getUser();
+    if (!u) return;
+    const hasBall = (BALL.owner === u);
+    const mateHasBall = !!(BALL.owner && BALL.owner.team === u.team && BALL.owner !== u);
+    const atkMode = isUserAttackControl();
+    const aerial = isAerialBall();
+    const spd = Math.hypot(u.vx, u.vz);
+    const km = CFG.keyMap;
+    const kS = formatKeyName(km.shoot);
+    const kP = formatKeyName(km.pass);
+    const kT = formatKeyName(km.thru);
+    const kSp = formatKeyName(km.sprint);
+
+    if (STATE.matchPhase === 'pk') { ui.modeTag.textContent = 'PK'; ui.modeTag.style.color = '#facc15'; }
+    else if (STATE.matchPhase === 'corner') { ui.modeTag.textContent = '코너킥'; ui.modeTag.style.color = '#38bdf8'; }
+    else if (STATE.matchPhase === 'throwin') { ui.modeTag.textContent = '스로인'; ui.modeTag.style.color = '#38bdf8'; }
+    else if (STATE.matchPhase === 'goalkick') { ui.modeTag.textContent = '세트피스'; ui.modeTag.style.color = '#38bdf8'; }
+    else if (STATE.matchPhase === 'kickoffPass') { ui.modeTag.textContent = '킥오프'; ui.modeTag.style.color = '#fde047'; }
+    else if (STATE.screen === 'practice') { ui.modeTag.textContent = aerial ? '공중볼' : '연습'; ui.modeTag.style.color = '#5eead4'; }
+    else if (u.role === 'GK') {
+      ui.modeTag.textContent = hasBall ? 'GK전개' : 'GK수비';
+      ui.modeTag.style.color = hasBall ? '#4ade80' : '#f59e0b';
+    } else if (atkMode) {
+      ui.modeTag.textContent = hasBall ? '공격' : (aerial ? '공중볼' : (mateHasBall ? '아군볼' : '세컨볼'));
+      ui.modeTag.style.color = '#4ade80';
+    } else {
+      ui.modeTag.textContent = u.jockeyActive ? '조키' : '수비';
+      ui.modeTag.style.color = u.jockeyActive ? '#c084fc' : '#f87171';
+    }
+
+    ui.viewTag.textContent = `#${u.num} ${u.role}`;
+    ui.stFill.style.width = Math.round(u.stamina) + '%';
+    ui.stFill.classList.toggle('low', u.stamina < 20);
+
+    if (u.knockOnBurst > 0) { ui.paceTag.textContent = '💨치달'; ui.paceTag.style.color = '#34d399'; }
+    else if (u.finesseBlend > 0.45) { ui.paceTag.textContent = '✨피네스'; ui.paceTag.style.color = '#2dd4bf'; }
+    else if (u.jockeyActive) { ui.paceTag.textContent = '🛡️조키'; ui.paceTag.style.color = '#c084fc'; }
+    else if (spd < 0.4) { ui.paceTag.textContent = '대기'; ui.paceTag.style.color = '#94a3b8'; }
+    else if (INPUT.sprint && u.stamina > 0.5) { ui.paceTag.textContent = '⚡질주'; ui.paceTag.style.color = '#fde047'; }
+    else { ui.paceTag.textContent = '걷기'; ui.paceTag.style.color = '#cbd5e1'; }
+
+    ui.lblBR.textContent = (u.finesseBlend > 0.45) ? '피네스' : '질주';
+    ui.keyBR.textContent = (hasBall && u.role !== 'GK') ? '×2치달 ↓피네' : kSp;
+
+    if (u.role === 'GK' && hasBall) {
+      ui.lblTL.textContent = '고탄도킥'; ui.keyTL.textContent = `홀드(${kS})`;
+      ui.lblTR.textContent = '패스';     ui.keyTR.textContent = '↑롱 ↓땅볼';
+      ui.lblBL.textContent = '스루';     ui.keyBL.textContent = `홀드(${kT})`;
+    } else if (u.role === 'GK' && !hasBall) {
+      ui.lblTL.textContent = '펀칭';     ui.keyTL.textContent = kS;
+      ui.lblTR.textContent = '잡기';     ui.keyTR.textContent = kP;
+      ui.lblBL.textContent = '다이빙';   ui.keyBL.textContent = kT;
+    } else if (atkMode) {
+      if (hasBall) {
+        ui.lblTL.textContent = '슛';       ui.keyTL.textContent = '↑칩 ↓감 ←파';
+        ui.lblTR.textContent = '패스';     ui.keyTR.textContent = '↑롱 ↓땅볼';
+        ui.lblBL.textContent = '스루';     ui.keyBL.textContent = `홀드(${kT})`;
+      } else if (mateHasBall) {
+        ui.lblTL.textContent = '슛';       ui.keyTL.textContent = `전환(${kS})`;
+        ui.lblTR.textContent = '패스';     ui.keyTR.textContent = `요청(${kP})`;
+        ui.lblBL.textContent = '스루';     ui.keyBL.textContent = `요청(${kT})`;
+      } else if (aerial) {
+        ui.lblTL.textContent = '헤딩슛';   ui.keyTL.textContent = `게이지(${kS})`;
+        ui.lblTR.textContent = '헤딩패스'; ui.keyTR.textContent = `점프(${kP})`;
+        ui.lblBL.textContent = '스루';     ui.keyBL.textContent = `홀드(${kT})`;
+      } else {
+        ui.lblTL.textContent = '슛';       ui.keyTL.textContent = '↑칩 ↓감 ←파';
+        ui.lblTR.textContent = '패스';     ui.keyTR.textContent = '↑롱 ↓땅볼';
+        ui.lblBL.textContent = '스루';     ui.keyBL.textContent = `홀드(${kT})`;
+      }
+    } else {
+      ui.lblTL.textContent = '스틸';     ui.keyTL.textContent = '탭 / ↓슬라이드';
+      ui.lblTR.textContent = isFixedPlayerMode() ? '고정' : '전환';
+      ui.keyTR.textContent = isFixedPlayerMode() ? '잠금' : kP;
+      ui.lblBL.textContent = '조키';     ui.keyBL.textContent = `홀드(${kT})`;
+    }
+  }
+
+  function drawMinimap() {
+    const c = ui.mmCtx;
+    const w = 146, h = 82, pad = 6;
+    const cw = w - pad * 2, ch = h - pad * 2;
+    const toMX = x => clamp(pad + ((x + COURT.hw) / (COURT.hw * 2)) * cw, 2, w - 2);
+    const toMZ = z => clamp(pad + ((z + COURT.hh) / (COURT.hh * 2)) * ch, 2, h - 2);
+
+    c.clearRect(0, 0, w, h);
+    c.fillStyle = '#14532d'; c.fillRect(pad, pad, cw, ch);
+    c.strokeStyle = 'rgba(255,255,255,0.68)'; c.lineWidth = 1.1;
+    c.strokeRect(pad, pad, cw, ch);
+    c.beginPath(); c.moveTo(w / 2, pad); c.lineTo(w / 2, h - pad); c.stroke();
+    c.beginPath(); c.arc(w / 2, h / 2, 10, 0, Math.PI * 2); c.stroke();
+
+    if (STATE.activeSport === 'soccer') {
+      const pw = (COURT.penW / (COURT.hw * 2)) * cw;
+      const ph = (COURT.penH / (COURT.hh * 2)) * ch;
+      c.strokeRect(pad, h / 2 - ph / 2, pw, ph);
+      c.strokeRect(w - pad - pw, h / 2 - ph / 2, pw, ph);
+    }
+
+    const gh = (COURT.goalHalfW / COURT.hh) * ch;
+    c.fillStyle = '#60a5fa'; c.fillRect(pad - 3, h / 2 - gh / 2, 3, gh);
+    c.fillStyle = '#f87171'; c.fillRect(w - pad, h / 2 - gh / 2, 3, gh);
+
+    if (FK_WALL.length) {
+      c.fillStyle = '#f97316';
+      FK_WALL.forEach(wObj => {
+        c.fillRect(toMX(wObj.x) - 1.5, toMZ(wObj.z) - 1.5, 3, 3);
+      });
+    }
+
+    if (STATE.ballDrop.active) {
+      const dx = toMX(STATE.ballDrop.x), dz = toMZ(STATE.ballDrop.z);
+      c.strokeStyle = '#fde047'; c.lineWidth = 1.1;
+      c.beginPath();
+      c.moveTo(dx - 2.5, dz); c.lineTo(dx + 2.5, dz);
+      c.moveTo(dx, dz - 2.5); c.lineTo(dx, dz + 2.5);
+      c.stroke();
+    }
+
+    const u = getUser();
+    if (u) {
+      const ux = toMX(u.x), uz = toMZ(u.z);
+      const lookAng = Math.atan2(fwdZ(STATE.camYaw), fwdX(STATE.camYaw));
+      c.fillStyle = 'rgba(253,224,71,0.22)';
+      c.beginPath(); c.moveTo(ux, uz);
+      c.arc(ux, uz, 22, lookAng - 0.45, lookAng + 0.45);
+      c.closePath(); c.fill();
+    }
+
+    PLAYERS.forEach(p => {
+      const px = toMX(p.x), pz = toMZ(p.z);
+      c.fillStyle = p.role === 'GK'
+        ? (p.team === 'B' ? '#f59e0b' : '#c084fc')
+        : (p.team === 'B' ? '#3b82f6' : '#ef4444');
+      c.beginPath(); c.arc(px, pz, p === u ? 4.0 : 2.5, 0, Math.PI * 2); c.fill();
+      if (p === u) { c.strokeStyle = '#fde047'; c.lineWidth = 1.4; c.stroke(); }
+      else if (p.id === STATE.passTargetId) { c.strokeStyle = '#38bdf8'; c.lineWidth = 1.3; c.stroke(); }
+    });
+
+    c.fillStyle = '#ffffff'; c.strokeStyle = '#0f172a'; c.lineWidth = 1;
+    c.beginPath(); c.arc(toMX(BALL.x), toMZ(BALL.z), 2.3, 0, Math.PI * 2);
+    c.fill(); c.stroke();
+  }
+
+  /* ==================== 19. 메인 루프 (★ v16 득점 슬로우모션 타임스케일) ==================== */
+  let lastTime = performance.now();
+  showScreen('home');
+
+  function tick(now) {
+    requestAnimationFrame(tick);
+    const rawDt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+
+    if (STATE.bannerTimer > 0 && STATE.bannerTimer < 90) {
+      STATE.bannerTimer -= rawDt;
+      if (STATE.bannerTimer <= 0) bannerEl.classList.remove('show', 'major');
+    }
+
+    // ★ v16 득점 후 1.5초간 0.30배속 슬로우모션으로 공/골망/키퍼 여운 연출
+    let simDt = rawDt;
+    if (STATE.goalPause > 0 && STATE.goalSlowmoTimer > 0) {
+      STATE.goalSlowmoTimer = Math.max(0, STATE.goalSlowmoTimer - rawDt);
+      simDt = rawDt * 0.30;
+    }
+
+    if (isInGameActive()) {
+      BALL.passAge = Math.min(99, BALL.passAge + simDt);
+      if (STATE.kickoffGrace > 0) STATE.kickoffGrace = Math.max(0, STATE.kickoffGrace - simDt);
+
+      PLAYERS.forEach(p => {
+        if (p.tackleTimer > 0) p.tackleTimer -= simDt;
+        if (p.tackleCd > 0) p.tackleCd -= simDt;
+        if (p.pokeAnim > 0) p.pokeAnim -= simDt;
+        if (p.pokeCd > 0) p.pokeCd -= simDt;
+        if (p.drivenKickAnim > 0) p.drivenKickAnim -= simDt;
+        if (p.passFollowTimer > 0) p.passFollowTimer -= simDt;
+        if (p.stunTimer > 0) p.stunTimer -= simDt;
+        if (p.pickupLock > 0) p.pickupLock -= simDt;
+        if (p.diveCd > 0) p.diveCd -= simDt;
+        if (p.gkReboundStun > 0) p.gkReboundStun -= simDt;
+        if (p.aiHoldTimer > 0) p.aiHoldTimer -= simDt;
+        if (p.aiSupportBoost > 0) p.aiSupportBoost -= simDt;
+        if (p.dribbleTouchAnim > 0) p.dribbleTouchAnim -= simDt;
+        if (p.knockOnBurst > 0) p.knockOnBurst -= simDt;
+        if (p.knockOnCd > 0) p.knockOnCd -= simDt;
+      });
+
+      if (STATE.goalPause > 0) {
+        STATE.goalPause -= rawDt;
+        updateBallPhysics(simDt);
+        updateBallDropPrediction();
+        if (STATE.goalPause <= 0) {
+          STATE.goalCamFocus.active = false;
+          resetPositions(STATE.screen === 'practice' ? 'B' : STATE.nextKickoffTeam);
+        }
+      } else {
+        if (STATE.matchPhase === 'pk') updatePKSequence(simDt);
+        if (STATE.screen === 'practice') updatePracticeDrill(simDt);
+        updateTacticalRoles(simDt);
+        updatePowerWindup(simDt);
+        updatePendingLooseAction(simDt);
+        updateUserPlayer(simDt);
+
+        if ((STATE.matchPhase === 'throwin' || STATE.matchPhase === 'goalkick' || STATE.matchPhase === 'corner') && STATE.setpiece) {
+          const taker = PLAYERS[STATE.setpiece.takerId];
+          if (taker && taker.id !== STATE.userIdx && STATE.setpiece.timer < -0.5) {
+            executeSetpieceKick(taker, 0.62, STATE.matchPhase === 'corner');
+          }
+        }
+
+        PLAYERS.forEach(p => {
+          if (p.id === STATE.userIdx) return;
+          if (p.role === 'GK') updateGoalkeeperAI(p, simDt);
+          else updateFieldAI(p, simDt);
+        });
+        resolvePlayerCollisions();
+        updateBallPhysics(simDt);
+        updateBallDropPrediction();
+      }
+
+      syncMeshesAndAnimations(simDt);
+      updateHUD();
+      drawMinimap();
+    }
+
+    updateGoalNets(simDt);
+    updateCamera(rawDt);
+    renderer.render(scene, camera);
+  }
+
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
